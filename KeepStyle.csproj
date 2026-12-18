@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <AssemblyName>KeepStyle</AssemblyName>
+    <RootNamespace>KeepStyle</RootNamespace>
+    <Nullable>disable</Nullable>
+    <GameDir Condition="'$(GameDir)' == ''">H:\Games\Steam\SteamApps\common\Citystate Metropolis</GameDir>
+    <ManagedDir>$(GameDir)\Citystate Metropolis_Data\Managed</ManagedDir>
+    <ModFolder>$(USERPROFILE)\AppData\LocalLow\Andy Sztark\Citystate Metropolis\Mods\Keep Style</ModFolder>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="$(ManagedDir)\*.dll" Exclude="$(ManagedDir)\System*.dll;$(ManagedDir)\mscorlib.dll;$(ManagedDir)\netstandard.dll;$(ManagedDir)\Microsoft.*.dll">
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="CheckGameDir" BeforeTargets="ResolveAssemblyReferences" Condition="!Exists('$(ManagedDir)\Assembly-CSharp.dll')">
+    <Error Text="Game assemblies not found in $(ManagedDir). Pass -p:GameDir=&quot;...\Citystate Metropolis&quot;." />
+  </Target>
+
+  <Target Name="Deploy" AfterTargets="Build" Condition="'$(Deploy)' == 'true'">
+    <MakeDir Directories="$(ModFolder)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ModFolder)" />
+    <Copy SourceFiles="mod.json" DestinationFolder="$(ModFolder)" />
+    <Message Importance="High" Text="Deployed to $(ModFolder): code mods load at the next launch." />
+  </Target>
+</Project>

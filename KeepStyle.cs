@@ -1,0 +1,1041 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using HarmonyLib;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+
+namespace KeepStyle
+{
+    public sealed class KeepStyleMod : SGCodeMod
+    {
+        [Serializable]
+        private sealed class SaveData
+        {
+            public List<StyleRule> keepStyles = new List<StyleRule>();
+            public List<StyleRule> pendingStyles = new List<StyleRule>();
+            public List<ZoneStyleRule> constructionStyles = new List<ZoneStyleRule>();
+            public List<GroupState> styleGroups = new List<GroupState>();
+        }
+
+        [Serializable]
+        private sealed class StyleRule
+        {
+            public int lotIndex;
+            public string styleId;
+        }
+
+        [Serializable]
+        private sealed class ZoneStyleRule
+        {
+            public int zoneType;
+            public string styleId;
+        }
+
+        [Serializable]
+        private sealed class GroupState
+        {
+            public string group;
+            public bool collapsed;
+        }
+
+        private sealed class ConstructionUi
+        {
+            public Button button;
+            public BuildingSets family;
+            public int zoneType;
+            public RectTransform colorDropdown;
+            public RectTransform colorCaption;
+            public Vector2 colorPosition;
+            public Vector2 captionPosition;
+            public Vector2 colorAnchoredPosition;
+            public Vector2 captionAnchoredPosition;
+            public readonly List<string> ids = new List<string>();
+            public readonly List<string> labels = new List<string>();
+            public readonly List<string> groups = new List<string>();
+        }
+
+        private sealed class StyleOption
+        {
+            public string id;
+            public string label;
+            public string group;
+        }
+
+        private sealed class StylePicker
+        {
+            public GameObject window;
+            public RectTransform rows;
+            public List<StyleOption> options;
+            public Action<StyleOption> select;
+            public readonly Dictionary<string, bool> collapsed = new Dictionary<string, bool>();
+        }
+
+        public static KeepStyleMod Instance;
+
+        private readonly Dictionary<int, string> keepStyles = new Dictionary<int, string>();
+        private readonly Dictionary<int, string> pendingStyles = new Dictionary<int, string>();
+        private readonly Dictionary<int, string> constructionStyles = new Dictionary<int, string>();
+        private readonly Dictionary<string, bool> collapsedStyleGroups = new Dictionary<string, bool>();
+        private readonly Dictionary<LotDesigner, ConstructionUi> constructionUIs = new Dictionary<LotDesigner, ConstructionUi>();
+        private readonly Dictionary<Census, Toggle> keepToggles = new Dictionary<Census, Toggle>();
+        private readonly Dictionary<Census, Button> censusStyleButtons = new Dictionary<Census, Button>();
+        private readonly Dictionary<LotUnit, int> appliedConstructionRevisions = new Dictionary<LotUnit, int>();
+        private readonly HashSet<int> redesigningLots = new HashSet<int>();
+
+        private int constructionRevision;
+        private StylePicker stylePicker;
+        private const string CollapsedGroupsPrefsKey = "KeepStyle.CollapsedStyleGroups";
+        private const string LegacyCollapsedGroupsPrefsKey = "FixedStyle.CollapsedStyleGroups";
+
+        public override void OnLoad()
+        {
+            Instance = this;
+            LoadCollapsedStyleGroupsFromPrefs();
+            Harmony.PatchAll(typeof(KeepStyleMod).Assembly);
+            SGModAPI.LotBuilt += OnLotBuilt;
+            SGModAPI.LotRemoved += OnLotRemoved;
+        }
+
+        public override void OnSceneReady()
+        {
+            CleanupInjectedUi();
+            keepStyles.Clear();
+            pendingStyles.Clear();
+            constructionStyles.Clear();
+            constructionUIs.Clear();
+            keepToggles.Clear();
+            censusStyleButtons.Clear();
+            appliedConstructionRevisions.Clear();
+            redesigningLots.Clear();
+            constructionRevision = 0;
+            stylePicker = null;
+        }
+
+        private void CleanupInjectedUi()
+        {
+            foreach (ConstructionUi ui in constructionUIs.Values)
+            {
+                if (ui.colorDropdown != null) ui.colorDropdown.anchoredPosition = ui.colorAnchoredPosition;
+                if (ui.colorCaption != null && ui.colorDropdown != null && !ui.colorCaption.IsChildOf(ui.colorDropdown))
+                    ui.colorCaption.anchoredPosition = ui.captionAnchoredPosition;
+                if (ui.button != null) UnityEngine.Object.Destroy(ui.button.gameObject);
+            }
+
+            foreach (Button button in censusStyleButtons.Values)
+            {
+                if (button != null) UnityEngine.Object.Destroy(button.gameObject);
+            }
+            foreach (Toggle toggle in keepToggles.Values)
+            {
+                if (toggle != null) UnityEngine.Object.Destroy(toggle.gameObject);
+            }
+            foreach (Census census in censusStyleButtons.Keys)
+            {
+                if (census != null && census.theme != null) census.theme.gameObject.SetActive(true);
+            }
+        }
+
+        public override void OnLoadData(string folder)
+        {
+            string path = Path.Combine(folder, "styles.json");
+            if (!File.Exists(path)) return;
+
+            try
+            {
+                SaveData data = JsonUtility.FromJson<SaveData>(File.ReadAllText(path));
+                if (data == null) return;
+                LoadRules(data.keepStyles, keepStyles);
+                LoadRules(data.pendingStyles, pendingStyles);
+                LoadZoneStyles(data.constructionStyles, constructionStyles);
+                LoadGroupStates(data.styleGroups, collapsedStyleGroups);
+            }
+            catch (Exception exception)
+            {
+                LogError("Could not load styles.json: " + exception);
+            }
+        }
+
+        public override void OnSave(string folder)
+        {
+            SaveData data = new SaveData
+            {
+                keepStyles = ToRules(keepStyles),
+                pendingStyles = ToRules(pendingStyles),
+                constructionStyles = ToZoneRules(constructionStyles),
+                styleGroups = ToGroupStates(collapsedStyleGroups)
+            };
+            File.WriteAllText(Path.Combine(folder, "styles.json"), JsonUtility.ToJson(data));
+            SaveCollapsedStyleGroupsToPrefs();
+        }
+
+        private static void LoadRules(List<StyleRule> rules, Dictionary<int, string> target)
+        {
+            if (rules == null) return;
+            foreach (StyleRule rule in rules)
+            {
+                if (rule != null && rule.lotIndex >= 0 && !string.IsNullOrEmpty(rule.styleId))
+                    target[rule.lotIndex] = rule.styleId;
+            }
+        }
+
+        private static List<StyleRule> ToRules(Dictionary<int, string> source)
+        {
+            List<StyleRule> result = new List<StyleRule>(source.Count);
+            foreach (KeyValuePair<int, string> pair in source)
+                result.Add(new StyleRule { lotIndex = pair.Key, styleId = pair.Value });
+            return result;
+        }
+
+        private static void LoadZoneStyles(List<ZoneStyleRule> rules, Dictionary<int, string> target)
+        {
+            if (rules == null) return;
+            foreach (ZoneStyleRule rule in rules)
+            {
+                if (rule != null && !string.IsNullOrEmpty(rule.styleId))
+                    target[rule.zoneType] = rule.styleId;
+            }
+        }
+
+        private static List<ZoneStyleRule> ToZoneRules(Dictionary<int, string> source)
+        {
+            List<ZoneStyleRule> result = new List<ZoneStyleRule>(source.Count);
+            foreach (KeyValuePair<int, string> pair in source)
+                result.Add(new ZoneStyleRule { zoneType = pair.Key, styleId = pair.Value });
+            return result;
+        }
+
+        private static void LoadGroupStates(List<GroupState> states, Dictionary<string, bool> target)
+        {
+            if (states == null) return;
+            foreach (GroupState state in states)
+            {
+                if (state != null && !string.IsNullOrEmpty(state.group))
+                    target[state.group] = state.collapsed;
+            }
+        }
+
+        private static List<GroupState> ToGroupStates(Dictionary<string, bool> source)
+        {
+            List<GroupState> result = new List<GroupState>(source.Count);
+            foreach (KeyValuePair<string, bool> pair in source)
+                result.Add(new GroupState { group = pair.Key, collapsed = pair.Value });
+            return result;
+        }
+
+        private void LoadCollapsedStyleGroupsFromPrefs()
+        {
+            string json = PlayerPrefs.GetString(CollapsedGroupsPrefsKey, string.Empty);
+            if (string.IsNullOrEmpty(json)) json = PlayerPrefs.GetString(LegacyCollapsedGroupsPrefsKey, string.Empty);
+            if (string.IsNullOrEmpty(json)) return;
+            try
+            {
+                SaveData data = JsonUtility.FromJson<SaveData>(json);
+                if (data != null) LoadGroupStates(data.styleGroups, collapsedStyleGroups);
+            }
+            catch (Exception exception)
+            {
+                LogWarning("Could not load collapsed style groups: " + exception.Message);
+            }
+        }
+
+        private void SaveCollapsedStyleGroupsToPrefs()
+        {
+            SaveData data = new SaveData { styleGroups = ToGroupStates(collapsedStyleGroups) };
+            PlayerPrefs.SetString(CollapsedGroupsPrefsKey, JsonUtility.ToJson(data));
+            PlayerPrefs.Save();
+        }
+
+        private void OnLotBuilt(LotUnit lot)
+        {
+            if (lot == null) return;
+            int lotIndex = lot.data.lotIndex;
+            if (!pendingStyles.TryGetValue(lotIndex, out string pendingStyle)) return;
+
+            pendingStyles.Remove(lotIndex);
+            if (TryGetCurrentStyleId(lot, out string actualStyle) && actualStyle == pendingStyle)
+                keepStyles[lotIndex] = pendingStyle;
+            else
+                keepStyles.Remove(lotIndex);
+        }
+
+        private void OnLotRemoved(LotUnit lot)
+        {
+            if (lot == null) return;
+            int lotIndex = lot.data.lotIndex;
+            if (redesigningLots.Remove(lotIndex)) return;
+            keepStyles.Remove(lotIndex);
+            pendingStyles.Remove(lotIndex);
+        }
+
+        public void RemoveLotRules(LotUnit lot, bool keepForRedesign)
+        {
+            if (lot == null) return;
+            int lotIndex = lot.data.lotIndex;
+            if (keepForRedesign)
+            {
+                redesigningLots.Add(lotIndex);
+                return;
+            }
+            redesigningLots.Remove(lotIndex);
+            OnLotRemoved(lot);
+        }
+
+        public void RemoveProvisionalRule(LotUnit lot)
+        {
+            if (lot == null) return;
+            pendingStyles.Remove(lot.data.lotIndex);
+            appliedConstructionRevisions.Remove(lot);
+        }
+
+        public bool IsConstructionMenuActive(LotDesigner designer)
+        {
+            if (designer == null || !designer.isActiveAndEnabled) return false;
+            if (LotTool._ == null || LotTool._.lotDesigner != designer) return false;
+            return Census._ == null || !Census._.gameObject.activeInHierarchy;
+        }
+
+        private static int ZoneType(RCI zone)
+        {
+            return Convert.ToInt32(zone);
+        }
+
+        private string GetConstructionStyle(RCI zone)
+        {
+            constructionStyles.TryGetValue(ZoneType(zone), out string styleId);
+            return styleId;
+        }
+
+        public void SetConstructionStyle(RCI zone, string styleId)
+        {
+            int zoneType = ZoneType(zone);
+            if (string.Equals(GetConstructionStyle(zone), styleId, StringComparison.Ordinal)) return;
+            if (string.IsNullOrEmpty(styleId)) constructionStyles.Remove(zoneType);
+            else constructionStyles[zoneType] = styleId;
+            constructionRevision++;
+        }
+
+        public void RefreshConstructionUI(LotDesigner designer, LotUnit lot)
+        {
+            if (!constructionUIs.TryGetValue(designer, out ConstructionUi ui)) return;
+            lot = GetConstructionStyleSource(designer, lot);
+            if (lot == null) return;
+            BuildingSets family;
+            try { family = Assets._.GetBuildingSets(lot); }
+            catch (Exception exception)
+            {
+                LogWarning("Could not find building family for construction style list: " + exception.Message);
+                return;
+            }
+
+            int zoneType = ZoneType(designer.selectedRCI);
+            if (ui.family != family)
+            {
+                ui.family = family;
+                if (!TryGetStyleOptions(lot, ui.ids, ui.labels, ui.groups)) return;
+            }
+
+            string selectedStyleId = GetConstructionStyle(designer.selectedRCI);
+            ui.zoneType = zoneType;
+
+            UpdateConstructionLayout(designer, ui);
+            int selectedStyle = ui.ids.IndexOf(selectedStyleId);
+            SetButtonText(ui.button, selectedStyle >= 0 ? ui.labels[selectedStyle] : "Default");
+        }
+
+        public void EnsureConstructionUI(LotDesigner designer)
+        {
+            if (designer == null || constructionUIs.ContainsKey(designer) || SGModUIResources._ == null || designer.colorDropdown == null)
+                return;
+
+            RectTransform target = designer.colorDropdown.GetComponent<RectTransform>();
+            RectTransform parent = target.parent as RectTransform;
+            if (parent != null && parent.name == "Keep Style Construction Layout")
+                parent = parent.parent as RectTransform;
+            if (parent == null) return;
+            RemoveStaleConstructionArtifacts(parent, target);
+
+            ConstructionUi ui = new ConstructionUi();
+            float rowHeight = Mathf.Max(64, target.rect.height);
+            ui.button = SGModUIResources._.CreateButton(parent, "Default", 0, 0, target.rect.width, rowHeight, () => OpenConstructionStylePicker(designer));
+            ui.button.name = "Keep Style Button";
+            SetButtonText(ui.button, "Default");
+            ui.colorDropdown = target;
+            ui.colorPosition = TopLeftPosition(target);
+            ui.colorAnchoredPosition = target.anchoredPosition;
+            ui.colorCaption = designer.paletteCaption as RectTransform;
+            if (ui.colorCaption != null) { ui.captionPosition = TopLeftPosition(ui.colorCaption); ui.captionAnchoredPosition = ui.colorCaption.anchoredPosition; }
+            constructionUIs[designer] = ui;
+            UpdateConstructionLayout(designer, ui);
+            LogWarning("UI zoning: " + DescribeRect(target) + " button=" + DescribeRect(ui.button.GetComponent<RectTransform>()));
+        }
+
+        private static void RemoveStaleConstructionArtifacts(RectTransform parent, RectTransform target)
+        {
+            RectTransform[] layouts = parent.GetComponentsInChildren<RectTransform>(true);
+            foreach (RectTransform layout in layouts)
+            {
+                if (layout == parent || layout.name != "Keep Style Construction Layout") continue;
+                if (target != null && target.IsChildOf(layout)) target.SetParent(parent, worldPositionStays: true);
+                Button[] buttons = layout.GetComponentsInChildren<Button>(true);
+                foreach (Button button in buttons)
+                {
+                    if (button != null && button.name == "Keep Style Button")
+                    {
+                        button.gameObject.SetActive(false);
+                        UnityEngine.Object.Destroy(button.gameObject);
+                    }
+                }
+                UnityEngine.Object.Destroy(layout.gameObject);
+            }
+
+            Button[] directButtons = parent.GetComponentsInChildren<Button>(true);
+            foreach (Button button in directButtons)
+            {
+                if (button != null && button.name == "Keep Style Button")
+                {
+                    button.gameObject.SetActive(false);
+                    UnityEngine.Object.Destroy(button.gameObject);
+                }
+            }
+        }
+
+        public void EnsureCensusUI(Census census)
+        {
+            if (census == null || SGModUIResources._ == null || census.theme == null || census.architect == null)
+                return;
+
+            RectTransform style = census.theme.GetComponent<RectTransform>();
+            if (style == null) return;
+            RectTransform parent = style.parent as RectTransform;
+            if (parent == null) return;
+
+            if (!censusStyleButtons.ContainsKey(census))
+            {
+                Button button = SGModUIResources._.CreateButton(parent, "Default", 0, 0, style.rect.width, style.rect.height, () => OpenCensusStylePicker(census));
+                button.name = "Keep Style Lot Button";
+                SetButtonText(button, "Default");
+                PlaceAt(button.GetComponent<RectTransform>(), TopLeftPosition(style), style.rect.width, style.rect.height);
+                censusStyleButtons[census] = button;
+                census.theme.gameObject.SetActive(false);
+            }
+
+            if (!keepToggles.ContainsKey(census) && census.colorPalette != null)
+            {
+                RectTransform anchor = census.colorPalette.GetComponent<RectTransform>();
+                RectTransform toggleParent = anchor == null ? null : anchor.parent as RectTransform;
+                if (anchor != null && toggleParent != null)
+                {
+                    Toggle toggle = SGModUIResources._.CreateToggle(toggleParent, "Keep style", false, 0, 0, anchor.rect.width, value => SetKeepStyle(census, value));
+                    toggle.name = "Keep Style Keep Toggle";
+                    keepToggles[census] = toggle;
+                }
+            }
+            EnsureCensusRightLayout(census);
+            if (keepToggles.TryGetValue(census, out Toggle created) && created.name == "Keep Style Keep Toggle")
+            {
+                LogWarning("UI census: theme=" + DescribeRect(style) + " palette=" + DescribeRect(census.colorPalette.GetComponent<RectTransform>()) + " alternate=" + DescribeRect(census.alternateButtonImage == null ? null : census.alternateButtonImage.GetComponent<RectTransform>()) + " keep=" + DescribeRect(created.GetComponent<RectTransform>()));
+                created.name = "Keep Style Keep Toggle (placed)";
+            }
+        }
+
+        private static string DescribeRect(RectTransform rect)
+        {
+            if (rect == null) return "null";
+            Vector3[] corners = new Vector3[4];
+            rect.GetWorldCorners(corners);
+            return rect.name + " parent=" + (rect.parent == null ? "null" : rect.parent.name) + " local=" + rect.rect + " world=" + corners[0] + ".." + corners[2];
+        }
+
+        private void EnsureCensusRightLayout(Census census)
+        {
+            if (census == null || !keepToggles.TryGetValue(census, out Toggle toggle) || census.colorPalette == null || census.alternateButtonImage == null)
+                return;
+
+            RectTransform anchor = census.alternateButtonImage.GetComponent<RectTransform>();
+            RectTransform control = toggle.GetComponent<RectTransform>();
+            RectTransform palette = census.colorPalette.GetComponent<RectTransform>();
+            RectTransform parent = control == null ? null : control.parent as RectTransform;
+            if (anchor == null || parent == null || palette == null) return;
+            Vector3[] corners = new Vector3[4];
+            anchor.GetWorldCorners(corners);
+            Vector2 below = ParentTopLeftPosition(parent, corners[0]);
+            palette.GetWorldCorners(corners);
+            Vector2 left = ParentTopLeftPosition(parent, corners[0]);
+            RectTransform mark = toggle.targetGraphic == null ? null : toggle.targetGraphic.rectTransform;
+            float markWidth = mark == null ? 56 : mark.rect.width * Mathf.Abs(mark.lossyScale.x / parent.lossyScale.x);
+            float markHeight = mark == null ? 56 : mark.rect.height * Mathf.Abs(mark.lossyScale.y / parent.lossyScale.y);
+            SGModUIResources.Place(control, left.x - 0.5f * markWidth, below.y + 4, palette.rect.width, 48);
+        }
+
+        private void UpdateConstructionLayout(LotDesigner designer, ConstructionUi ui)
+        {
+            if (designer == null || ui == null || ui.button == null || designer.colorDropdown == null) return;
+            RectTransform target = designer.colorDropdown.GetComponent<RectTransform>();
+            if (target == null) return;
+            float rowHeight = Mathf.Max(64, target.rect.height);
+            target.anchoredPosition = ui.colorAnchoredPosition + Vector2.down * (rowHeight * 0.5f);
+            if (ui.colorCaption != null && !ui.colorCaption.IsChildOf(target))
+                ui.colorCaption.anchoredPosition = ui.captionAnchoredPosition + Vector2.down * (rowHeight * 0.5f);
+            PlaceAt(ui.button.GetComponent<RectTransform>(), new Vector2(ui.colorPosition.x, ui.colorPosition.y - 8 - rowHeight * 0.5f), target.rect.width, rowHeight);
+        }
+
+        private static LotUnit GetConstructionStyleSource(LotDesigner designer, LotUnit lot)
+        {
+            if (lot != null) return lot;
+            if (designer == null || LotTool._ == null || LotTool._.lotDesigner != designer) return null;
+
+            lot = AccessTools.Field(typeof(LotTool), "lotUnitPreview")?.GetValue(LotTool._) as LotUnit;
+            if (lot == null || lot.data == null) return null;
+
+            EstateType estate = designer.selectedRCI == RCI.S
+                ? EstateUtils.GetEstatTypeFromServiceType(designer.selectedService)
+                : EstateUtils.GetDefaultEstate(designer.selectedRCI);
+            lot.data.estate = (byte)estate;
+            lot.data.service = (byte)designer.selectedService;
+            lot.data.floorsReal = (byte)Mathf.Max(1, designer.maxFloorReal);
+            return lot;
+        }
+
+        private void OpenConstructionStylePicker(LotDesigner designer)
+        {
+            if (!constructionUIs.TryGetValue(designer, out ConstructionUi ui)) return;
+            List<StyleOption> options = new List<StyleOption>
+            {
+                new StyleOption { label = "Default", group = "Default" }
+            };
+            for (int i = 0; i < ui.ids.Count; i++)
+            {
+                options.Add(new StyleOption
+                {
+                    id = ui.ids[i],
+                    label = ui.labels[i],
+                    group = ui.groups[i]
+                });
+            }
+
+            OpenStylePicker("Building style", options, option =>
+            {
+                SetConstructionStyle(designer.selectedRCI, option.id);
+                RefreshConstructionUI(designer, null);
+            });
+        }
+
+        private void OpenCensusStylePicker(Census census)
+        {
+            LotUnit lot = GetCurrentLot(census);
+            if (lot == null || !TryGetStyleOptions(lot, out List<StyleOption> options)) return;
+
+            OpenStylePicker("Lot style", options, option =>
+            {
+                List<string> ids = new List<string>();
+                List<string> labels = new List<string>();
+                List<string> groups = new List<string>();
+                if (!TryGetStyleOptions(lot, ids, labels, groups)) return;
+                int index = ids.IndexOf(option.id);
+                if (index < 0) return;
+                census.theme.SetValueWithoutNotify(index);
+                census.ChangeStyle(0);
+                RefreshCensusUI(census);
+            });
+        }
+
+        private void OpenStylePicker(string title, List<StyleOption> options, Action<StyleOption> select)
+        {
+            CloseStylePicker();
+
+            StylePicker picker = new StylePicker
+            {
+                options = options,
+                select = select
+            };
+            RectTransform screen = SGModUIResources._.parent;
+            float windowWidth = screen == null || screen.rect.width < 1200 ? 1800 : Mathf.Min(1800, screen.rect.width - 96);
+            float windowHeight = screen == null || screen.rect.height < 1200 ? 2160 : screen.rect.height;
+            RectTransform content;
+            RectTransform window = SGModUIResources._.CreateWindow(title, windowWidth, windowHeight, out content, () =>
+            {
+                if (ReferenceEquals(stylePicker, picker)) stylePicker = null;
+            });
+            picker.window = window.gameObject;
+            SGModUIResources._.CreateScrollList(content, 0, 80, windowWidth - 96, windowHeight - 248, out picker.rows);
+            stylePicker = picker;
+            foreach (StyleOption option in options)
+            {
+                if (!picker.collapsed.ContainsKey(option.group) && collapsedStyleGroups.TryGetValue(option.group, out bool collapsed))
+                    picker.collapsed[option.group] = collapsed;
+            }
+            Button collapseAll = SGModUIResources._.CreateButton(content, "Collapse all", 0, 0, 300, 64, () => SetAllStyleGroups(picker, true));
+            Button expandAll = SGModUIResources._.CreateButton(content, "Expand all", 320, 0, 300, 64, () => SetAllStyleGroups(picker, false));
+            collapseAll.name = "Keep Style Collapse All";
+            expandAll.name = "Keep Style Expand All";
+            RebuildStylePicker(picker);
+        }
+
+        private void SetAllStyleGroups(StylePicker picker, bool collapsed)
+        {
+            if (picker == null) return;
+            foreach (StyleOption option in picker.options)
+            {
+                picker.collapsed[option.group] = collapsed;
+                collapsedStyleGroups[option.group] = collapsed;
+            }
+            SaveCollapsedStyleGroupsToPrefs();
+            RebuildStylePicker(picker);
+        }
+
+        private void RebuildStylePicker(StylePicker picker)
+        {
+            if (picker == null || picker.rows == null) return;
+            for (int i = picker.rows.childCount - 1; i >= 0; i--)
+                UnityEngine.Object.Destroy(picker.rows.GetChild(i).gameObject);
+
+            List<string> groupOrder = new List<string>();
+            foreach (StyleOption option in picker.options)
+            {
+                if (!groupOrder.Contains(option.group)) groupOrder.Add(option.group);
+            }
+
+            foreach (string group in groupOrder)
+            {
+                bool collapsed = picker.collapsed.TryGetValue(group, out bool isCollapsed) && isCollapsed;
+                RectTransform groupRow = SGModUIResources.AddRow(picker.rows, 64);
+                CreateGroupButton(groupRow, (collapsed ? "[+] " : "[-] ") + group, () =>
+                {
+                    picker.collapsed[group] = !collapsed;
+                    collapsedStyleGroups[group] = !collapsed;
+                    SaveCollapsedStyleGroupsToPrefs();
+                    RebuildStylePicker(picker);
+                });
+
+                if (collapsed) continue;
+                foreach (StyleOption option in picker.options)
+                {
+                    if (option.group != group) continue;
+                    RectTransform optionRow = SGModUIResources.AddRow(picker.rows, 64);
+                    StyleOption selected = option;
+                    Button styleButton = SGModUIResources._.CreateButton(optionRow, option.label, 0, 0, 200, 56, () =>
+                    {
+                        picker.select?.Invoke(selected);
+                        CloseStylePicker();
+                    });
+                    TMP_Text styleText = styleButton.GetComponentInChildren<TMP_Text>(true);
+                    float textWidth = styleText == null ? 160 : styleText.GetPreferredValues(option.label).x;
+                    SGModUIResources.Place(styleButton, 48, 4, Mathf.Clamp(textWidth + 56, 160, 1400), 56);
+                }
+            }
+        }
+
+        private static Button CreateGroupButton(RectTransform row, string text, UnityEngine.Events.UnityAction onClick)
+        {
+            Image background = row.gameObject.AddComponent<Image>();
+            background.color = new Color(0.06f, 0.12f, 0.14f, 0.96f);
+            Button button = row.gameObject.AddComponent<Button>();
+            button.targetGraphic = background;
+            button.transition = Selectable.Transition.ColorTint;
+            ColorBlock colors = button.colors;
+            colors.normalColor = new Color(0.06f, 0.12f, 0.14f, 0.96f);
+            colors.highlightedColor = new Color(0.12f, 0.22f, 0.24f, 0.98f);
+            colors.pressedColor = colors.highlightedColor;
+            colors.selectedColor = colors.normalColor;
+            button.colors = colors;
+            button.onClick.AddListener(onClick);
+
+            TextMeshProUGUI label = SGModUIResources._.CreateLabel(row, text, 24, 0, 1400, 64);
+            label.fontStyle = FontStyles.Bold;
+            label.color = ColorManager._.lightWhiteSG;
+            return button;
+        }
+
+        private void CloseStylePicker()
+        {
+            if (stylePicker?.window != null)
+                SGModUIResources.CloseWindow(stylePicker.window);
+            stylePicker = null;
+        }
+
+        private static void SetButtonText(Button button, string text)
+        {
+            if (button == null) return;
+            TMP_Text caption = button.GetComponentInChildren<TMP_Text>(true);
+            if (caption != null)
+            {
+                caption.text = text;
+                caption.fontSize = 26;
+            }
+        }
+
+        private void SetKeepStyle(Census census, bool value)
+        {
+            LotUnit lot = GetCurrentLot(census);
+            if (lot == null) return;
+            if (!value)
+            {
+                keepStyles.Remove(lot.data.lotIndex);
+                return;
+            }
+
+            if (TryGetCurrentStyleId(lot, out string styleId)) keepStyles[lot.data.lotIndex] = styleId;
+        }
+
+        public void RefreshCensusUI(Census census)
+        {
+            EnsureCensusUI(census);
+            EnsureCensusRightLayout(census);
+            LotUnit lot = GetCurrentLot(census);
+            if (lot == null) return;
+
+            if (censusStyleButtons.TryGetValue(census, out Button styleButton) &&
+                TryGetStyleOptions(lot, out List<StyleOption> options))
+            {
+                string currentStyle = TryGetCurrentStyleId(lot, out string styleId) ? styleId : null;
+                StyleOption current = options.Find(option => option.id == currentStyle);
+                SetButtonText(styleButton, current == null ? "Default" : current.label);
+                styleButton.interactable = lot.data.state == LotState.Built;
+            }
+
+            if (keepToggles.TryGetValue(census, out Toggle toggle))
+            {
+                toggle.SetIsOnWithoutNotify(keepStyles.ContainsKey(lot.data.lotIndex));
+                toggle.interactable = lot.data.state == LotState.Built;
+            }
+        }
+
+        public void CaptureChangedCensusStyle(Census census)
+        {
+            LotUnit lot = GetCurrentLot(census);
+            if (lot == null || !keepStyles.ContainsKey(lot.data.lotIndex)) return;
+            if (TryGetCurrentStyleId(lot, out string styleId)) keepStyles[lot.data.lotIndex] = styleId;
+        }
+
+        public void RefreshAppliedRevision(LotUnit lot)
+        {
+            if (lot != null && IsRegisteredLot(lot) && IsConstructionMenuActive(LotTool._.lotDesigner))
+                appliedConstructionRevisions[lot] = constructionRevision;
+        }
+
+        public bool IsConstructionStyleOutdated(LotDesigner designer, LotUnit lot)
+        {
+            if (!IsConstructionMenuActive(designer) || lot == null || !IsRegisteredLot(lot)) return false;
+            if (!LotTool._.urbanPlannerLots.Contains(lot)) return false;
+            return !appliedConstructionRevisions.TryGetValue(lot, out int revision) || revision != constructionRevision;
+        }
+
+        public void ApplyStyleAfterOriginalPick(LotUnit lot)
+        {
+            if (lot == null || lot.data == null) return;
+
+            string wanted = null;
+            bool registered = IsRegisteredLot(lot);
+            if (keepStyles.TryGetValue(lot.data.lotIndex, out string fixedStyle)) wanted = fixedStyle;
+            else if (pendingStyles.TryGetValue(lot.data.lotIndex, out string pendingStyle)) wanted = pendingStyle;
+            else if (!registered && LotTool._ != null && IsConstructionMenuActive(LotTool._.lotDesigner))
+                wanted = GetConstructionStyle(LotTool._.lotDesigner.selectedRCI);
+            else if (registered && lot.data.state == LotState.Provisional && LotTool._ != null && IsConstructionMenuActive(LotTool._.lotDesigner))
+            {
+                wanted = GetConstructionStyle(LotTool._.lotDesigner.selectedRCI);
+                if (string.IsNullOrEmpty(wanted)) pendingStyles.Remove(lot.data.lotIndex);
+                else pendingStyles[lot.data.lotIndex] = wanted;
+                appliedConstructionRevisions[lot] = constructionRevision;
+            }
+
+            if (!string.IsNullOrEmpty(wanted)) TryApplyStyle(lot, wanted);
+        }
+
+        private static bool IsRegisteredLot(LotUnit lot)
+        {
+            return LotManager.lots != null && lot.data.lotIndex >= 0 && lot.data.lotIndex < LotManager.lots.Length && LotManager.lots[lot.data.lotIndex] == lot;
+        }
+
+        private static LotUnit GetCurrentLot(Census census)
+        {
+            return AccessTools.Field(typeof(Census), "lu")?.GetValue(census) as LotUnit;
+        }
+
+        private static bool TryGetCurrentStyleId(LotUnit lot, out string styleId)
+        {
+            styleId = lot.data.buildingSetID;
+            try
+            {
+                BuildingSets family = Assets._.GetBuildingSets(lot);
+                if (!string.IsNullOrEmpty(styleId))
+                {
+                    for (int i = 0; i < family.lod0Sets.Length; i++)
+                        if (SGModBuilding.GetID(family, i) == styleId) return true;
+                }
+                int index = lot.data.set != null && lot.data.set.Length > 0 ? lot.data.set[0] : 0;
+                if (index >= 0 && index < family.lod0Sets.Length)
+                {
+                    styleId = SGModBuilding.GetID(family, index);
+                    return true;
+                }
+            }
+            catch (Exception exception)
+            {
+                Instance?.LogWarning("Could not resolve current style: " + exception.Message);
+            }
+            styleId = null;
+            return false;
+        }
+
+        private static bool TryGetStyleOptions(LotUnit lot, List<string> ids, List<string> labels, List<string> groups)
+        {
+            ids.Clear();
+            labels.Clear();
+            groups.Clear();
+            try
+            {
+                BuildingSets family = Assets._.GetBuildingSets(lot);
+                for (int i = 0; i < family.lod0Sets.Length; i++)
+                {
+                    Set style = family.lod0Sets[i];
+                    ids.Add(SGModBuilding.GetID(family, i));
+                    string label = string.IsNullOrEmpty(style.contentID) ? "Style " + (i + 1) : style.name;
+                    labels.Add(StyleItemLabel(label));
+                    groups.Add(StyleGroup(style, label));
+                }
+                return true;
+            }
+            catch (Exception exception)
+            {
+                Instance?.LogWarning("Could not build style list: " + exception.Message);
+                return false;
+            }
+        }
+
+        private static bool TryGetStyleOptions(LotUnit lot, out List<StyleOption> options)
+        {
+            options = new List<StyleOption>();
+            List<string> ids = new List<string>();
+            List<string> labels = new List<string>();
+            List<string> groups = new List<string>();
+            if (!TryGetStyleOptions(lot, ids, labels, groups)) return false;
+            for (int i = 0; i < ids.Count; i++)
+                options.Add(new StyleOption { id = ids[i], label = labels[i], group = groups[i] });
+            return true;
+        }
+
+        private static string StyleItemLabel(string label)
+        {
+            int slash = label.IndexOf('/');
+            return NormalStyleName(slash > 0 ? label.Substring(slash + 1).Trim() : label);
+        }
+
+        private static string StyleGroup(Set style, string label)
+        {
+            int slash = label.IndexOf('/');
+            if (slash > 0) return NormalStyleName(label.Substring(0, slash).Trim());
+            if (!string.IsNullOrEmpty(style.contentID))
+            {
+                int idSlash = style.contentID.IndexOf('/');
+                string modId = idSlash > 0 ? style.contentID.Substring(0, idSlash) : style.contentID;
+                SGMod mod = SGModManager.Mods.Find(candidate => candidate.manifest != null && candidate.manifest.id == modId);
+                return NormalStyleName(mod == null ? modId : mod.Title);
+            }
+            return "In-Game";
+        }
+
+        private static string NormalStyleName(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return value;
+            bool hasLetter = false;
+            bool allUpper = true;
+            foreach (char character in value)
+            {
+                if (!char.IsLetter(character)) continue;
+                hasLetter = true;
+                if (!char.IsUpper(character)) allUpper = false;
+            }
+            if (!hasLetter || !allUpper) return value;
+            return CultureInfo.InvariantCulture.TextInfo.ToTitleCase(value.ToLowerInvariant());
+        }
+
+        private static bool TryApplyStyle(LotUnit lot, string styleId)
+        {
+            try
+            {
+                BuildingSets family = Assets._.GetBuildingSets(lot);
+                for (int i = 0; i < family.lod0Sets.Length; i++)
+                {
+                    if (SGModBuilding.GetID(family, i) != styleId) continue;
+                    if (lot.data.set == null || lot.data.set.Length == 0) return false;
+                    lot.data.set[0] = (byte)i;
+                    lot.data.buildingSetID = styleId;
+                    return true;
+                }
+            }
+            catch (Exception exception)
+            {
+                Instance?.LogWarning("Could not apply style " + styleId + ": " + exception.Message);
+            }
+            return false;
+        }
+
+        private static void PlaceBelow(RectTransform control, RectTransform target, float gap)
+        {
+            if (control == null || target == null) return;
+            RectTransform parent = control.parent as RectTransform;
+            if (parent == null) return;
+            Vector3[] corners = new Vector3[4];
+            target.GetWorldCorners(corners);
+            Vector2 position = ParentTopLeftPosition(parent, corners[0]);
+            float width = target.rect.width;
+            float height = control.rect.height;
+            SGModUIResources.Place(control, position.x, position.y + gap, width, height);
+        }
+
+        private static void PlaceAbove(RectTransform control, RectTransform target, float gap)
+        {
+            if (control == null || target == null) return;
+            RectTransform parent = control.parent as RectTransform;
+            if (parent == null) return;
+            Vector3[] corners = new Vector3[4];
+            target.GetWorldCorners(corners);
+            Vector2 position = ParentTopLeftPosition(parent, corners[1]);
+            float width = target.rect.width;
+            float height = target.rect.height;
+            SGModUIResources.Place(control, position.x, position.y - height - gap, width, height);
+        }
+
+        private static Vector2 TopLeftPosition(RectTransform rect)
+        {
+            if (rect == null || rect.parent == null) return Vector2.zero;
+            Vector3[] corners = new Vector3[4];
+            rect.GetWorldCorners(corners);
+            return ParentTopLeftPosition(rect.parent as RectTransform, corners[1]);
+        }
+
+        private static void PlaceAt(RectTransform control, Vector2 position, float width, float height, float yOffset = 0)
+        {
+            if (control == null) return;
+            SGModUIResources.Place(control, position.x, position.y + yOffset, width, height);
+        }
+
+        private static Vector2 ParentTopLeftPosition(RectTransform parent, Vector3 worldPoint)
+        {
+            if (parent == null) return Vector2.zero;
+            Vector3 local = parent.InverseTransformPoint(worldPoint);
+            return new Vector2(
+                local.x + parent.rect.width * parent.pivot.x,
+                parent.rect.height * (1f - parent.pivot.y) - local.y);
+        }
+
+        public static void MarkConstructionSelectionChanged()
+        {
+            if (Instance != null) Instance.constructionRevision++;
+        }
+
+        [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.PickStyles))]
+        private static class PickStylesPatch
+        {
+            private static void Postfix(LotUnit lu)
+            {
+                try { Instance?.ApplyStyleAfterOriginalPick(lu); }
+                catch (Exception exception) { Instance?.LogError("PickStyles patch failed: " + exception); }
+            }
+        }
+
+        [HarmonyPatch(typeof(LotManager), nameof(LotManager.AddLot))]
+        private static class AddLotPatch
+        {
+            private static void Postfix(LotUnit lu)
+            {
+                if (Instance == null || lu == null || lu.data.state != LotState.Provisional || LotTool._ == null) return;
+                Instance.redesigningLots.Remove(lu.data.lotIndex);
+                if (!Instance.IsConstructionMenuActive(LotTool._.lotDesigner)) return;
+                string styleId = Instance.GetConstructionStyle(LotTool._.lotDesigner.selectedRCI);
+                if (string.IsNullOrEmpty(styleId)) Instance.pendingStyles.Remove(lu.data.lotIndex);
+                else Instance.pendingStyles[lu.data.lotIndex] = styleId;
+                Instance.appliedConstructionRevisions[lu] = Instance.constructionRevision;
+            }
+        }
+
+        [HarmonyPatch(typeof(LotManager), nameof(LotManager.DestroyLot))]
+        private static class DestroyLotPatch
+        {
+            private static void Prefix(LotUnit lu, bool keepForRedesign = false)
+            {
+                Instance?.RemoveLotRules(lu, keepForRedesign);
+            }
+        }
+
+        [HarmonyPatch(typeof(LotManager), nameof(LotManager.RemoveProvisionalLot))]
+        private static class RemoveProvisionalLotPatch
+        {
+            private static void Prefix(LotUnit lu)
+            {
+                Instance?.RemoveProvisionalRule(lu);
+            }
+        }
+
+        [HarmonyPatch(typeof(Census), "SetupArchitectControls")]
+        private static class SetupArchitectControlsPatch
+        {
+            private static void Postfix(Census __instance)
+            {
+                Instance?.RefreshCensusUI(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(Census), "UpdateData")]
+        private static class CensusUpdatePatch
+        {
+            private static void Postfix(Census __instance)
+            {
+                Instance?.RefreshCensusUI(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(Census), nameof(Census.ChangeStyle))]
+        private static class CensusStylePatch
+        {
+            private static void Postfix(Census __instance, int setToChange)
+            {
+                if (setToChange == 0) Instance?.CaptureChangedCensusStyle(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(LotDesigner), "Start")]
+        private static class LotDesignerStartPatch
+        {
+            private static void Postfix(LotDesigner __instance)
+            {
+                Instance?.EnsureConstructionUI(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(LotDesigner), "Update")]
+        private static class LotDesignerUpdatePatch
+        {
+            private static void Postfix(LotDesigner __instance)
+            {
+                if (Instance == null) return;
+                Instance.EnsureConstructionUI(__instance);
+                if (LotTool._ != null && Instance.IsConstructionMenuActive(__instance))
+                    Instance.RefreshConstructionUI(__instance, LotTool._.lotHovered);
+            }
+        }
+
+        [HarmonyPatch(typeof(LotDesigner), nameof(LotDesigner.UpdateStats))]
+        private static class LotDesignerStatsPatch
+        {
+            private static void Postfix(LotDesigner __instance, LotUnit lu)
+            {
+                if (Instance == null) return;
+                Instance.EnsureConstructionUI(__instance);
+                Instance.RefreshConstructionUI(__instance, lu);
+            }
+        }
+
+        [HarmonyPatch(typeof(LotDesigner), "Outdated")]
+        private static class LotDesignerOutdatedPatch
+        {
+            private static void Postfix(LotDesigner __instance, LotUnit lu, ref bool __result)
+            {
+                if (Instance != null && Instance.IsConstructionStyleOutdated(__instance, lu)) __result = true;
+            }
+        }
+    }
+}
