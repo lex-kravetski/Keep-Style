@@ -64,6 +64,9 @@ namespace KeepStyle
             public Vector2 captionAnchoredPosition;
             public string displayedChoice;
             public StyleChoice decodedChoice;
+            public string tooltip;
+            public string tooltipChoice;
+            public BuildingSets tooltipFamily;
             public readonly List<string> ids = new List<string>();
             public readonly List<string> labels = new List<string>();
             public readonly List<string> groups = new List<string>();
@@ -120,6 +123,7 @@ namespace KeepStyle
         private readonly Dictionary<LotDesigner, ConstructionUi> constructionUIs = new Dictionary<LotDesigner, ConstructionUi>();
         private readonly Dictionary<Census, Toggle> keepToggles = new Dictionary<Census, Toggle>();
         private readonly Dictionary<Census, Button> censusStyleButtons = new Dictionary<Census, Button>();
+        private readonly Dictionary<Census, string> censusStyleTooltips = new Dictionary<Census, string>();
         private readonly Dictionary<LotUnit, int> appliedConstructionRevisions = new Dictionary<LotUnit, int>();
         private readonly HashSet<int> redesigningLots = new HashSet<int>();
 
@@ -133,7 +137,7 @@ namespace KeepStyle
         private static RCI contextRci;
         private static ServiceType contextService;
         private static int contextIndustryFlags;
-        private static readonly Dictionary<string, string> styleGroupCache = new Dictionary<string, string>();
+        private static readonly Dictionary<string, StyleOption> styleDisplayCache = new Dictionary<string, StyleOption>();
         private const string CollapsedGroupsPrefsKey = "KeepStyle.CollapsedStyleGroups";
         private const string LegacyCollapsedGroupsPrefsKey = "FixedStyle.CollapsedStyleGroups";
 
@@ -153,7 +157,7 @@ namespace KeepStyle
             contextDesigner = null;
             contextButton = null;
             cachedContext = null;
-            styleGroupCache.Clear();
+            styleDisplayCache.Clear();
             keepStyles.Clear();
             pendingStyles.Clear();
             constructionStyles.Clear();
@@ -162,6 +166,7 @@ namespace KeepStyle
             constructionUIs.Clear();
             keepToggles.Clear();
             censusStyleButtons.Clear();
+            censusStyleTooltips.Clear();
             appliedConstructionRevisions.Clear();
             redesigningLots.Clear();
             constructionRevision = 0;
@@ -488,6 +493,21 @@ namespace KeepStyle
                 selectedStyle >= 0 ? ui.labels[selectedStyle] :
                 selectedChoice != null ? (selectedChoice.group ?? FindGroupForStyle(selectedChoice.id) ?? selectedChoice.id) + " / random" : "Default";
             SetButtonText(ui.button, caption);
+            if (ui.tooltip == null || ui.tooltipFamily != family || !string.Equals(ui.tooltipChoice, selectedStyleId, StringComparison.Ordinal))
+            {
+                ui.tooltipFamily = family;
+                ui.tooltipChoice = selectedStyleId;
+                if (selectedChoice == null) ui.tooltip = "Default";
+                else if (selectedChoice.entireGroup) ui.tooltip = selectedChoice.group;
+                else if (selectedStyle >= 0)
+                    ui.tooltip = FormatStyleTooltip(ui.labels[selectedStyle], ui.groups[selectedStyle]);
+                else
+                {
+                    StyleOption savedStyle = FindStyleDisplay(selectedChoice.id);
+                    ui.tooltip = FormatStyleTooltip(savedStyle?.label ?? selectedChoice.id,
+                        selectedChoice.group ?? savedStyle?.group);
+                }
+            }
         }
 
         public void EnsureConstructionUI(LotDesigner designer)
@@ -507,6 +527,10 @@ namespace KeepStyle
             ui.button = SGModUIResources._.CreateButton(parent, "Default", 0, 0, target.rect.width, rowHeight, () => OpenConstructionStylePicker(designer));
             ui.button.name = "Keep Style Button";
             SetButtonText(ui.button, "Default");
+            ToolTipTrigger constructionTooltip = ui.button.gameObject.AddComponent<ToolTipTrigger>();
+            constructionTooltip.tooltipID = -2;
+            constructionTooltip.targetRect = ui.button.GetComponent<RectTransform>();
+            constructionTooltip.detail = () => ui.tooltip ?? "Default";
             ui.colorDropdown = target;
             ui.colorPosition = TopLeftPosition(target);
             ui.colorAnchoredPosition = target.anchoredPosition;
@@ -562,6 +586,10 @@ namespace KeepStyle
                 Button button = SGModUIResources._.CreateButton(parent, "Default", 0, 0, style.rect.width, style.rect.height, () => OpenCensusStylePicker(census));
                 button.name = "Keep Style Lot Button";
                 SetButtonText(button, "Default");
+                ToolTipTrigger lotTooltip = button.gameObject.AddComponent<ToolTipTrigger>();
+                lotTooltip.tooltipID = -2;
+                lotTooltip.targetRect = button.GetComponent<RectTransform>();
+                lotTooltip.detail = () => censusStyleTooltips.TryGetValue(census, out string text) ? text : "Default";
                 PlaceAt(button.GetComponent<RectTransform>(), TopLeftPosition(style), style.rect.width, style.rect.height);
                 censusStyleButtons[census] = button;
                 census.theme.gameObject.SetActive(false);
@@ -858,6 +886,8 @@ namespace KeepStyle
                 keepStyles.TryGetValue(lot.data.lotIndex, out string savedChoice);
                 StyleChoice choice = DecodeChoice(savedChoice);
                 SetButtonText(styleButton, choice != null && choice.entireGroup ? choice.group + " / All the Group" : current == null ? "Default" : current.label);
+                censusStyleTooltips[census] = choice != null && choice.entireGroup ? choice.group :
+                    current == null ? "Default" : FormatStyleTooltip(current.label, current.group);
                 styleButton.interactable = lot.data.state == LotState.Built;
             }
 
@@ -976,11 +1006,10 @@ namespace KeepStyle
                 BuildingSets family = Assets._.GetBuildingSets(lot);
                 for (int i = 0; i < family.lod0Sets.Length; i++)
                 {
-                    Set style = family.lod0Sets[i];
+                    StyleOption display = GetStyleDisplay(family.lod0Sets[i], i);
                     ids.Add(SGModBuilding.GetID(family, i));
-                    string label = string.IsNullOrEmpty(style.contentID) ? "Style " + (i + 1) : style.name;
-                    labels.Add(StyleItemLabel(label));
-                    groups.Add(StyleGroup(style, label));
+                    labels.Add(display.label);
+                    groups.Add(display.group);
                 }
                 return true;
             }
@@ -1013,24 +1042,38 @@ namespace KeepStyle
             return styleId;
         }
 
-        private static string FindGroupForStyle(string styleId)
+        private static string FormatStyleTooltip(string name, string group)
         {
-            if (Assets._ == null || Assets._.allBuildingSets == null || string.IsNullOrEmpty(styleId)) return null;
-            if (styleGroupCache.TryGetValue(styleId, out string cached)) return cached;
+            return string.IsNullOrEmpty(group) ? name : name + "\nGroup: " + group;
+        }
+
+        private static StyleOption GetStyleDisplay(Set style, int index)
+        {
+            string name = string.IsNullOrEmpty(style.contentID) ? "Style " + (index + 1) : style.name;
+            return new StyleOption { label = StyleItemLabel(name), group = StyleGroup(style, name) };
+        }
+
+        private static StyleOption FindStyleDisplay(string styleId)
+        {
+            if (string.IsNullOrEmpty(styleId) || Assets._ == null || Assets._.allBuildingSets == null) return null;
+            if (styleDisplayCache.TryGetValue(styleId, out StyleOption cached)) return cached;
             foreach (BuildingSets family in Assets._.allBuildingSets)
             {
                 if (family == null || family.lod0Sets == null) continue;
                 for (int i = 0; i < family.lod0Sets.Length; i++)
                 {
-                    Set style = family.lod0Sets[i];
-                    if (style == null || SGModBuilding.GetID(family, i) != styleId) continue;
-                    string label = string.IsNullOrEmpty(style.contentID) ? "Style " + (i + 1) : style.name;
-                    string group = StyleGroup(style, label);
-                    styleGroupCache[styleId] = group;
-                    return group;
+                    if (family.lod0Sets[i] == null || SGModBuilding.GetID(family, i) != styleId) continue;
+                    StyleOption display = GetStyleDisplay(family.lod0Sets[i], i);
+                    styleDisplayCache[styleId] = display;
+                    return display;
                 }
             }
             return null;
+        }
+
+        private static string FindGroupForStyle(string styleId)
+        {
+            return FindStyleDisplay(styleId)?.group;
         }
 
         private static int PickRandomGroupIndex(List<string> groups, string group)
