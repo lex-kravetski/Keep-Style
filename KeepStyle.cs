@@ -51,6 +51,12 @@ namespace KeepStyle
             public bool collapsed;
         }
 
+        [Serializable]
+        private sealed class StyleGroupSettings
+        {
+            public List<GroupState> groups = new List<GroupState>();
+        }
+
         private sealed class ConstructionUi
         {
             public Button button;
@@ -62,6 +68,7 @@ namespace KeepStyle
             public Vector2 captionPosition;
             public Vector2 colorAnchoredPosition;
             public Vector2 captionAnchoredPosition;
+            public bool layoutConfigured;
             public string displayedChoice;
             public StyleChoice decodedChoice;
             public string tooltip;
@@ -78,6 +85,7 @@ namespace KeepStyle
             public string label;
             public string group;
             public bool entireGroup;
+            public int index = -1;
         }
 
         [Serializable]
@@ -122,6 +130,7 @@ namespace KeepStyle
         private readonly Dictionary<string, bool> collapsedStyleGroups = new Dictionary<string, bool>();
         private readonly Dictionary<LotDesigner, ConstructionUi> constructionUIs = new Dictionary<LotDesigner, ConstructionUi>();
         private readonly Dictionary<Census, Toggle> keepToggles = new Dictionary<Census, Toggle>();
+        private readonly HashSet<Census> placedKeepToggles = new HashSet<Census>();
         private readonly Dictionary<Census, Button> censusStyleButtons = new Dictionary<Census, Button>();
         private readonly Dictionary<Census, string> censusStyleTooltips = new Dictionary<Census, string>();
         private readonly Dictionary<LotUnit, int> appliedConstructionRevisions = new Dictionary<LotUnit, int>();
@@ -140,6 +149,7 @@ namespace KeepStyle
         private static readonly Dictionary<string, StyleOption> styleDisplayCache = new Dictionary<string, StyleOption>();
         private const string CollapsedGroupsPrefsKey = "KeepStyle.CollapsedStyleGroups";
         private const string LegacyCollapsedGroupsPrefsKey = "FixedStyle.CollapsedStyleGroups";
+        private const string StyleGroupSettingsFileName = "style-groups.json";
 
         public override void OnLoad()
         {
@@ -165,6 +175,7 @@ namespace KeepStyle
             lotContexts.Clear();
             constructionUIs.Clear();
             keepToggles.Clear();
+            placedKeepToggles.Clear();
             censusStyleButtons.Clear();
             censusStyleTooltips.Clear();
             appliedConstructionRevisions.Clear();
@@ -217,7 +228,7 @@ namespace KeepStyle
                     foreach (LotContext rule in data.lotContexts)
                         if (rule != null && rule.lotIndex >= 0 && !string.IsNullOrEmpty(rule.context))
                             lotContexts[rule.lotIndex] = rule.context;
-                LoadGroupStates(data.styleGroups, collapsedStyleGroups);
+                LoadMissingGroupStates(data.styleGroups, collapsedStyleGroups);
             }
             catch (Exception exception)
             {
@@ -239,7 +250,7 @@ namespace KeepStyle
             foreach (KeyValuePair<int, string> pair in lotContexts)
                 data.lotContexts.Add(new LotContext { lotIndex = pair.Key, context = pair.Value });
             File.WriteAllText(Path.Combine(folder, "styles.json"), JsonUtility.ToJson(data));
-            SaveCollapsedStyleGroupsToPrefs();
+            SaveCollapsedStyleGroupsToFile();
         }
 
         private static void LoadRules(List<StyleRule> rules, Dictionary<int, string> target)
@@ -288,6 +299,16 @@ namespace KeepStyle
             }
         }
 
+        private static void LoadMissingGroupStates(List<GroupState> states, Dictionary<string, bool> target)
+        {
+            if (states == null) return;
+            foreach (GroupState state in states)
+            {
+                if (state != null && !string.IsNullOrEmpty(state.group) && !target.ContainsKey(state.group))
+                    target[state.group] = state.collapsed;
+            }
+        }
+
         private static List<GroupState> ToGroupStates(Dictionary<string, bool> source)
         {
             List<GroupState> result = new List<GroupState>(source.Count);
@@ -298,25 +319,54 @@ namespace KeepStyle
 
         private void LoadCollapsedStyleGroupsFromPrefs()
         {
+            string path = Path.Combine(Application.persistentDataPath, "KeepStyle", StyleGroupSettingsFileName);
+            if (File.Exists(path))
+            {
+                try
+                {
+                    StyleGroupSettings fileSettings = JsonUtility.FromJson<StyleGroupSettings>(File.ReadAllText(path));
+                    if (fileSettings != null) LoadGroupStates(fileSettings.groups, collapsedStyleGroups);
+                    return;
+                }
+                catch (Exception exception)
+                {
+                    LogWarning("Could not load style group settings file: " + exception.Message);
+                }
+            }
+
+            bool migratedLegacySettings = false;
             string json = PlayerPrefs.GetString(CollapsedGroupsPrefsKey, string.Empty);
             if (string.IsNullOrEmpty(json)) json = PlayerPrefs.GetString(LegacyCollapsedGroupsPrefsKey, string.Empty);
-            if (string.IsNullOrEmpty(json)) return;
+            if (!string.IsNullOrEmpty(json))
+            {
+                try
+                {
+                    SaveData data = JsonUtility.FromJson<SaveData>(json);
+                    if (data != null) LoadGroupStates(data.styleGroups, collapsedStyleGroups);
+                    migratedLegacySettings = true;
+                }
+                catch (Exception exception)
+                {
+                    LogWarning("Could not load legacy collapsed style groups: " + exception.Message);
+                }
+            }
+            if (migratedLegacySettings) SaveCollapsedStyleGroupsToFile();
+        }
+
+        private void SaveCollapsedStyleGroupsToFile()
+        {
+            string directory = Path.Combine(Application.persistentDataPath, "KeepStyle");
+            string path = Path.Combine(directory, StyleGroupSettingsFileName);
             try
             {
-                SaveData data = JsonUtility.FromJson<SaveData>(json);
-                if (data != null) LoadGroupStates(data.styleGroups, collapsedStyleGroups);
+                Directory.CreateDirectory(directory);
+                StyleGroupSettings settings = new StyleGroupSettings { groups = ToGroupStates(collapsedStyleGroups) };
+                File.WriteAllText(path, JsonUtility.ToJson(settings));
             }
             catch (Exception exception)
             {
-                LogWarning("Could not load collapsed style groups: " + exception.Message);
+                LogWarning("Could not save style group settings file: " + exception.Message);
             }
-        }
-
-        private void SaveCollapsedStyleGroupsToPrefs()
-        {
-            SaveData data = new SaveData { styleGroups = ToGroupStates(collapsedStyleGroups) };
-            PlayerPrefs.SetString(CollapsedGroupsPrefsKey, JsonUtility.ToJson(data));
-            PlayerPrefs.Save();
         }
 
         private void OnLotBuilt(LotUnit lot)
@@ -538,7 +588,6 @@ namespace KeepStyle
             if (ui.colorCaption != null) { ui.captionPosition = TopLeftPosition(ui.colorCaption); ui.captionAnchoredPosition = ui.colorCaption.anchoredPosition; }
             constructionUIs[designer] = ui;
             UpdateConstructionLayout(designer, ui);
-            LogWarning("UI zoning: " + DescribeRect(target) + " button=" + DescribeRect(ui.button.GetComponent<RectTransform>()));
         }
 
         private static void RemoveStaleConstructionArtifacts(RectTransform parent, RectTransform target)
@@ -607,23 +656,15 @@ namespace KeepStyle
                 }
             }
             EnsureCensusRightLayout(census);
-            if (keepToggles.TryGetValue(census, out Toggle created) && created.name == "Keep Style Keep Toggle")
+            if (keepToggles.TryGetValue(census, out Toggle created) && created.name == "Keep Style Keep Toggle" && placedKeepToggles.Contains(census))
             {
-                LogWarning("UI census: theme=" + DescribeRect(style) + " palette=" + DescribeRect(census.colorPalette.GetComponent<RectTransform>()) + " alternate=" + DescribeRect(census.alternateButtonImage == null ? null : census.alternateButtonImage.GetComponent<RectTransform>()) + " keep=" + DescribeRect(created.GetComponent<RectTransform>()));
                 created.name = "Keep Style Keep Toggle (placed)";
             }
         }
 
-        private static string DescribeRect(RectTransform rect)
-        {
-            if (rect == null) return "null";
-            Vector3[] corners = new Vector3[4];
-            rect.GetWorldCorners(corners);
-            return rect.name + " parent=" + (rect.parent == null ? "null" : rect.parent.name) + " local=" + rect.rect + " world=" + corners[0] + ".." + corners[2];
-        }
-
         private void EnsureCensusRightLayout(Census census)
         {
+            if (census != null && placedKeepToggles.Contains(census)) return;
             if (census == null || !keepToggles.TryGetValue(census, out Toggle toggle) || census.colorPalette == null || census.alternateButtonImage == null)
                 return;
 
@@ -641,18 +682,20 @@ namespace KeepStyle
             float markWidth = mark == null ? 56 : mark.rect.width * Mathf.Abs(mark.lossyScale.x / parent.lossyScale.x);
             float markHeight = mark == null ? 56 : mark.rect.height * Mathf.Abs(mark.lossyScale.y / parent.lossyScale.y);
             SGModUIResources.Place(control, left.x - 0.5f * markWidth, below.y + 4, palette.rect.width, 48);
+            placedKeepToggles.Add(census);
         }
 
         private void UpdateConstructionLayout(LotDesigner designer, ConstructionUi ui)
         {
-            if (designer == null || ui == null || ui.button == null || designer.colorDropdown == null) return;
+            if (designer == null || ui == null || ui.layoutConfigured || ui.button == null || designer.colorDropdown == null) return;
             RectTransform target = designer.colorDropdown.GetComponent<RectTransform>();
-            if (target == null) return;
+            if (target == null || target.rect.width <= 0 || target.rect.height <= 0) return;
             float rowHeight = Mathf.Max(64, target.rect.height);
             target.anchoredPosition = ui.colorAnchoredPosition + Vector2.down * (rowHeight * 0.5f);
             if (ui.colorCaption != null && !ui.colorCaption.IsChildOf(target))
                 ui.colorCaption.anchoredPosition = ui.captionAnchoredPosition + Vector2.down * (rowHeight * 0.5f);
             PlaceAt(ui.button.GetComponent<RectTransform>(), new Vector2(ui.colorPosition.x, ui.colorPosition.y - 8 - rowHeight * 0.5f), target.rect.width, rowHeight);
+            ui.layoutConfigured = true;
         }
 
         private static LotUnit GetConstructionStyleSource(LotDesigner designer, LotUnit lot)
@@ -687,7 +730,8 @@ namespace KeepStyle
                 {
                     id = ui.ids[i],
                     label = ui.labels[i],
-                    group = ui.groups[i]
+                    group = ui.groups[i],
+                    index = i
                 });
             }
 
@@ -703,20 +747,47 @@ namespace KeepStyle
             LotUnit lot = GetCurrentLot(census);
             if (lot == null || !TryGetStyleOptions(lot, out List<StyleOption> options)) return;
 
+            Dictionary<string, string> idsByDisplayKey = new Dictionary<string, string>();
+            Dictionary<string, int> indexesByDisplayKey = new Dictionary<string, int>();
+            foreach (StyleOption style in options)
+            {
+                string key = StyleDisplayKey(style.group, style.label);
+                idsByDisplayKey[key] = style.id;
+                indexesByDisplayKey[key] = style.index;
+            }
+
             OpenStylePicker("Lot style", options, option =>
             {
-                List<string> ids = new List<string>();
-                List<string> labels = new List<string>();
-                List<string> groups = new List<string>();
-                if (!TryGetStyleOptions(lot, ids, labels, groups)) return;
-                int index = option.entireGroup ? PickRandomGroupIndex(groups, option.group) : ids.IndexOf(option.id);
-                if (index < 0) return;
-                census.theme.SetValueWithoutNotify(index);
-                census.ChangeStyle(0);
+                StyleOption selected = option;
+                if (option.entireGroup)
+                {
+                    List<StyleOption> groupStyles = new List<StyleOption>();
+                    foreach (StyleOption candidate in options)
+                        if (candidate.group == option.group && candidate.index >= 0) groupStyles.Add(candidate);
+                    if (groupStyles.Count == 0) return;
+                    selected = groupStyles[UnityEngine.Random.Range(0, groupStyles.Count)];
+                }
+
+                string displayKey = StyleDisplayKey(selected.group, selected.label);
+                if (!idsByDisplayKey.TryGetValue(displayKey, out string selectedId) ||
+                    !indexesByDisplayKey.TryGetValue(displayKey, out int index) || index < 0 || index >= options.Count)
+                    return;
+                BuildingSets family = Assets._.GetBuildingSets(lot);
+                if (index >= family.lod0Sets.Length || SGModBuilding.GetID(family, index) != selectedId) return;
+
+                if (lot.data.set == null || lot.data.set.Length == 0) return;
+                lot.data.set[0] = (byte)index;
+                lot.data.buildingSetID = selectedId;
+                World._.StartCoroutine(census.RebuildBuildingMesh(lot));
                 if (option.entireGroup || keepStyles.ContainsKey(lot.data.lotIndex))
-                    keepStyles[lot.data.lotIndex] = EncodeChoice(option.id, option.group, option.entireGroup);
+                    keepStyles[lot.data.lotIndex] = EncodeChoice(selectedId, selected.group, option.entireGroup);
                 RefreshCensusUI(census);
             });
+        }
+
+        private static string StyleDisplayKey(string group, string styleName)
+        {
+            return (group ?? string.Empty) + "\u001f" + (styleName ?? string.Empty);
         }
 
         private void OpenStylePicker(string title, List<StyleOption> options, Action<StyleOption> select)
@@ -739,11 +810,19 @@ namespace KeepStyle
             picker.window = window.gameObject;
             SGModUIResources._.CreateScrollList(content, 0, 80, windowWidth - 96, windowHeight - 248, out picker.rows);
             stylePicker = picker;
+            bool addedGroupDefaults = false;
             foreach (StyleOption option in options)
             {
-                if (!picker.collapsed.ContainsKey(option.group) && collapsedStyleGroups.TryGetValue(option.group, out bool collapsed))
-                    picker.collapsed[option.group] = collapsed;
+                if (picker.collapsed.ContainsKey(option.group)) continue;
+                if (!collapsedStyleGroups.TryGetValue(option.group, out bool collapsed))
+                {
+                    collapsed = true;
+                    collapsedStyleGroups[option.group] = collapsed;
+                    addedGroupDefaults = true;
+                }
+                picker.collapsed[option.group] = collapsed;
             }
+            if (addedGroupDefaults) SaveCollapsedStyleGroupsToFile();
             Button collapseAll = SGModUIResources._.CreateButton(content, "Collapse all", 0, 0, 300, 64, () => SetAllStyleGroups(picker, true));
             Button expandAll = SGModUIResources._.CreateButton(content, "Expand all", 320, 0, 300, 64, () => SetAllStyleGroups(picker, false));
             collapseAll.name = "Keep Style Collapse All";
@@ -759,7 +838,7 @@ namespace KeepStyle
                 picker.collapsed[option.group] = collapsed;
                 collapsedStyleGroups[option.group] = collapsed;
             }
-            SaveCollapsedStyleGroupsToPrefs();
+            SaveCollapsedStyleGroupsToFile();
             RebuildStylePicker(picker);
         }
 
@@ -783,7 +862,7 @@ namespace KeepStyle
                 {
                     picker.collapsed[group] = !collapsed;
                     collapsedStyleGroups[group] = !collapsed;
-                    SaveCollapsedStyleGroupsToPrefs();
+                    SaveCollapsedStyleGroupsToFile();
                     RebuildStylePicker(picker);
                 });
 
@@ -874,7 +953,6 @@ namespace KeepStyle
         public void RefreshCensusUI(Census census)
         {
             EnsureCensusUI(census);
-            EnsureCensusRightLayout(census);
             LotUnit lot = GetCurrentLot(census);
             if (lot == null) return;
 
@@ -1028,7 +1106,7 @@ namespace KeepStyle
             List<string> groups = new List<string>();
             if (!TryGetStyleOptions(lot, ids, labels, groups)) return false;
             for (int i = 0; i < ids.Count; i++)
-                options.Add(new StyleOption { id = ids[i], label = labels[i], group = groups[i] });
+                options.Add(new StyleOption { id = ids[i], label = labels[i], group = groups[i], index = i });
             return true;
         }
 
@@ -1050,7 +1128,14 @@ namespace KeepStyle
         private static StyleOption GetStyleDisplay(Set style, int index)
         {
             string name = string.IsNullOrEmpty(style.contentID) ? "Style " + (index + 1) : style.name;
-            return new StyleOption { label = StyleItemLabel(name), group = StyleGroup(style, name) };
+            string group = StyleGroup(style, name);
+            if (name.IndexOf('/') < 0 && string.Equals(name, group, StringComparison.OrdinalIgnoreCase))
+            {
+                int contentSeparator = style.contentID == null ? -1 : style.contentID.LastIndexOf('/');
+                if (contentSeparator >= 0 && contentSeparator < style.contentID.Length - 1)
+                    name = style.contentID.Substring(contentSeparator + 1).Trim();
+            }
+            return new StyleOption { label = StyleItemLabel(name), group = group, index = index };
         }
 
         private static StyleOption FindStyleDisplay(string styleId)
