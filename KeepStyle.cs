@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -86,6 +87,7 @@ namespace KeepStyle
             public string group;
             public bool entireGroup;
             public int index = -1;
+            public BuildingSets family;
         }
 
         [Serializable]
@@ -97,17 +99,29 @@ namespace KeepStyle
         }
 
         private const string ChoicePrefix = "keepstyle:choice:";
+        private const string LegacyBuiltInGroupName = "In-Game";
+        private const string BuiltInGroupName = "Built-In";
+
+        private static string NormalizeStyleGroup(string group)
+        {
+            return string.Equals(group, LegacyBuiltInGroupName, StringComparison.Ordinal) ? BuiltInGroupName : group;
+        }
 
         private static string EncodeChoice(string id, string group, bool entireGroup)
         {
-            return ChoicePrefix + JsonUtility.ToJson(new StyleChoice { id = id, group = group, entireGroup = entireGroup });
+            return ChoicePrefix + JsonUtility.ToJson(new StyleChoice { id = id, group = NormalizeStyleGroup(group), entireGroup = entireGroup });
         }
 
         private static StyleChoice DecodeChoice(string value)
         {
             if (string.IsNullOrEmpty(value)) return null;
             if (!value.StartsWith(ChoicePrefix, StringComparison.Ordinal)) return new StyleChoice { id = value };
-            try { return JsonUtility.FromJson<StyleChoice>(value.Substring(ChoicePrefix.Length)); }
+            try
+            {
+                StyleChoice choice = JsonUtility.FromJson<StyleChoice>(value.Substring(ChoicePrefix.Length));
+                if (choice != null) choice.group = NormalizeStyleGroup(choice.group);
+                return choice;
+            }
             catch (Exception) { return null; }
         }
 
@@ -117,7 +131,17 @@ namespace KeepStyle
             public RectTransform rows;
             public List<StyleOption> options;
             public Action<StyleOption> select;
+            public StyleChoice selectedChoice;
+            public float availableWidth;
             public readonly Dictionary<string, bool> collapsed = new Dictionary<string, bool>();
+        }
+
+        private sealed class StylePreviewRequest
+        {
+            public string key;
+            public string path;
+            public BuildingSets family;
+            public int index;
         }
 
         public static KeepStyleMod Instance;
@@ -135,9 +159,17 @@ namespace KeepStyle
         private readonly Dictionary<Census, string> censusStyleTooltips = new Dictionary<Census, string>();
         private readonly Dictionary<LotUnit, int> appliedConstructionRevisions = new Dictionary<LotUnit, int>();
         private readonly HashSet<int> redesigningLots = new HashSet<int>();
+        private readonly Dictionary<string, Sprite> stylePreviewCache = new Dictionary<string, Sprite>();
+        private readonly Dictionary<string, List<Action<Sprite>>> stylePreviewCallbacks = new Dictionary<string, List<Action<Sprite>>>();
+        private readonly Queue<StylePreviewRequest> stylePreviewQueue = new Queue<StylePreviewRequest>();
+        private static Sprite roundedPreviewMask;
+        private static Sprite selectedPreviewOutline;
+        private static Sprite collapsedGroupArrow;
+        private static Sprite expandedGroupArrow;
 
         private int constructionRevision;
         private StylePicker stylePicker;
+        private bool stylePreviewQueueRunning;
         private static int contextFrame = -1;
         private static LotDesigner contextDesigner;
         private static string cachedContext;
@@ -295,7 +327,7 @@ namespace KeepStyle
             foreach (GroupState state in states)
             {
                 if (state != null && !string.IsNullOrEmpty(state.group))
-                    target[state.group] = state.collapsed;
+                    target[NormalizeStyleGroup(state.group)] = state.collapsed;
             }
         }
 
@@ -304,8 +336,9 @@ namespace KeepStyle
             if (states == null) return;
             foreach (GroupState state in states)
             {
-                if (state != null && !string.IsNullOrEmpty(state.group) && !target.ContainsKey(state.group))
-                    target[state.group] = state.collapsed;
+                if (state == null || string.IsNullOrEmpty(state.group)) continue;
+                string group = NormalizeStyleGroup(state.group);
+                if (!target.ContainsKey(group)) target[group] = state.collapsed;
             }
         }
 
@@ -731,7 +764,8 @@ namespace KeepStyle
                     id = ui.ids[i],
                     label = ui.labels[i],
                     group = ui.groups[i],
-                    index = i
+                    index = i,
+                    family = ui.family
                 });
             }
 
@@ -739,7 +773,7 @@ namespace KeepStyle
             {
                 SetConstructionStyle(designer.selectedRCI, option.id == null && !option.entireGroup ? null : EncodeChoice(option.id, option.group, option.entireGroup));
                 RefreshConstructionUI(designer, null);
-            });
+            }, DecodeChoice(GetConstructionStyle(designer.selectedRCI)));
         }
 
         private void OpenCensusStylePicker(Census census)
@@ -756,6 +790,9 @@ namespace KeepStyle
                 indexesByDisplayKey[key] = style.index;
             }
 
+            string currentChoice = keepStyles.TryGetValue(lot.data.lotIndex, out string storedChoice)
+                ? storedChoice
+                : (TryGetCurrentStyleId(lot, out string currentStyleId) ? ChoiceForStyle(lot, currentStyleId) : null);
             OpenStylePicker("Lot style", options, option =>
             {
                 StyleOption selected = option;
@@ -782,7 +819,7 @@ namespace KeepStyle
                 if (option.entireGroup || keepStyles.ContainsKey(lot.data.lotIndex))
                     keepStyles[lot.data.lotIndex] = EncodeChoice(selectedId, selected.group, option.entireGroup);
                 RefreshCensusUI(census);
-            });
+            }, DecodeChoice(currentChoice));
         }
 
         private static string StyleDisplayKey(string group, string styleName)
@@ -790,14 +827,15 @@ namespace KeepStyle
             return (group ?? string.Empty) + "\u001f" + (styleName ?? string.Empty);
         }
 
-        private void OpenStylePicker(string title, List<StyleOption> options, Action<StyleOption> select)
+        private void OpenStylePicker(string title, List<StyleOption> options, Action<StyleOption> select, StyleChoice selectedChoice = null)
         {
             CloseStylePicker();
 
             StylePicker picker = new StylePicker
             {
                 options = options,
-                select = select
+                select = select,
+                selectedChoice = selectedChoice
             };
             RectTransform screen = SGModUIResources._.parent;
             float windowWidth = screen == null || screen.rect.width < 1200 ? 1800 : Mathf.Min(1800, screen.rect.width - 96);
@@ -809,10 +847,12 @@ namespace KeepStyle
             });
             picker.window = window.gameObject;
             SGModUIResources._.CreateScrollList(content, 0, 80, windowWidth - 96, windowHeight - 248, out picker.rows);
+            picker.availableWidth = windowWidth - 96;
             stylePicker = picker;
             bool addedGroupDefaults = false;
             foreach (StyleOption option in options)
             {
+                if (option.id == null && !option.entireGroup) continue;
                 if (picker.collapsed.ContainsKey(option.group)) continue;
                 if (!collapsedStyleGroups.TryGetValue(option.group, out bool collapsed))
                 {
@@ -823,8 +863,19 @@ namespace KeepStyle
                 picker.collapsed[option.group] = collapsed;
             }
             if (addedGroupDefaults) SaveCollapsedStyleGroupsToFile();
-            Button collapseAll = SGModUIResources._.CreateButton(content, "Collapse all", 0, 0, 300, 64, () => SetAllStyleGroups(picker, true));
-            Button expandAll = SGModUIResources._.CreateButton(content, "Expand all", 320, 0, 300, 64, () => SetAllStyleGroups(picker, false));
+            bool hasDefault = options.Exists(option => option.id == null && !option.entireGroup);
+            float toolbarOffset = 0;
+            if (hasDefault)
+            {
+                SGModUIResources._.CreateButton(content, "Default", 0, 0, 260, 64, () =>
+                {
+                    picker.select?.Invoke(new StyleOption { label = "Default", group = "Default" });
+                    CloseStylePicker();
+                });
+                toolbarOffset = 280;
+            }
+            Button collapseAll = SGModUIResources._.CreateButton(content, "Collapse all", toolbarOffset, 0, 300, 64, () => SetAllStyleGroups(picker, true));
+            Button expandAll = SGModUIResources._.CreateButton(content, "Expand all", toolbarOffset + 320, 0, 300, 64, () => SetAllStyleGroups(picker, false));
             collapseAll.name = "Keep Style Collapse All";
             expandAll.name = "Keep Style Expand All";
             RebuildStylePicker(picker);
@@ -835,6 +886,7 @@ namespace KeepStyle
             if (picker == null) return;
             foreach (StyleOption option in picker.options)
             {
+                if (option.id == null && !option.entireGroup) continue;
                 picker.collapsed[option.group] = collapsed;
                 collapsedStyleGroups[option.group] = collapsed;
             }
@@ -851,20 +903,38 @@ namespace KeepStyle
             List<string> groupOrder = new List<string>();
             foreach (StyleOption option in picker.options)
             {
+                if (option.id == null && !option.entireGroup) continue;
                 if (!groupOrder.Contains(option.group)) groupOrder.Add(option.group);
             }
 
+            RectTransform selectedGroupRow = null;
             foreach (string group in groupOrder)
             {
                 bool collapsed = picker.collapsed.TryGetValue(group, out bool isCollapsed) && isCollapsed;
                 RectTransform groupRow = SGModUIResources.AddRow(picker.rows, 64);
-                CreateGroupButton(groupRow, (collapsed ? "[+] " : "[-] ") + group, () =>
+                bool selectedGroup = picker.selectedChoice != null && picker.selectedChoice.entireGroup && picker.selectedChoice.group == group;
+                UnityEngine.Events.UnityAction toggleGroup = () =>
                 {
                     picker.collapsed[group] = !collapsed;
                     collapsedStyleGroups[group] = !collapsed;
                     SaveCollapsedStyleGroupsToFile();
                     RebuildStylePicker(picker);
-                });
+                };
+                CreateGroupHeader(groupRow);
+                CreateDisclosureButton(groupRow, collapsed, toggleGroup);
+                TextMeshProUGUI groupLabel = SGModUIResources._.CreateLabel(groupRow, group, 0, 0, 0, 64, 36);
+                groupLabel.fontStyle = FontStyles.Bold;
+                groupLabel.color = Color.white;
+                groupLabel.raycastTarget = true;
+                LayoutElement labelLayout = groupLabel.gameObject.AddComponent<LayoutElement>();
+                labelLayout.minWidth = 0;
+                labelLayout.preferredHeight = 64;
+                labelLayout.flexibleWidth = 1;
+                Button labelButton = groupLabel.gameObject.AddComponent<Button>();
+                labelButton.targetGraphic = groupLabel;
+                labelButton.transition = Selectable.Transition.None;
+                labelButton.navigation = new Navigation { mode = Navigation.Mode.None };
+                labelButton.onClick.AddListener(toggleGroup);
 
                 if (picker.options.Exists(option => option.group == group && option.id != null))
                 {
@@ -873,50 +943,408 @@ namespace KeepStyle
                         picker.select?.Invoke(new StyleOption { group = group, entireGroup = true });
                         CloseStylePicker();
                     });
-                    RectTransform allRect = allGroup.GetComponent<RectTransform>();
-                    allRect.anchorMin = new Vector2(1, 1);
-                    allRect.anchorMax = new Vector2(1, 1);
-                    allRect.pivot = new Vector2(1, 1);
-                    allRect.anchoredPosition = new Vector2(-12, -4);
+                    LayoutElement allLayout = allGroup.gameObject.AddComponent<LayoutElement>();
+                    allLayout.minWidth = 260;
+                    allLayout.preferredWidth = 260;
+                    allLayout.minHeight = 56;
+                    allLayout.preferredHeight = 56;
+                    allGroup.transition = Selectable.Transition.None;
+                    if (allGroup.targetGraphic != null)
+                    {
+                        allGroup.targetGraphic.color = new Color(1f, 1f, 1f, 0f);
+                    }
                 }
+                if (selectedGroup) selectedGroupRow = groupRow;
 
                 if (collapsed) continue;
-                foreach (StyleOption option in picker.options)
+                List<StyleOption> groupStyles = picker.options.FindAll(option => option.group == group);
+                const float tileSize = 280f;
+                const float previewSize = 256f;
+                const float tileGap = 12f;
+                int columns = Mathf.Max(1, Mathf.FloorToInt((picker.availableWidth - 16f + tileGap) / (tileSize + tileGap)));
+                for (int start = 0; start < groupStyles.Count; start += columns)
                 {
-                    if (option.group != group) continue;
-                    RectTransform optionRow = SGModUIResources.AddRow(picker.rows, 64);
-                    StyleOption selected = option;
-                    Button styleButton = SGModUIResources._.CreateButton(optionRow, option.label, 0, 0, 200, 56, () =>
+                    RectTransform iconRow = SGModUIResources.AddRow(picker.rows, tileSize + tileGap);
+                    int end = Mathf.Min(groupStyles.Count, start + columns);
+                    for (int item = start; item < end; item++)
                     {
-                        picker.select?.Invoke(selected);
-                        CloseStylePicker();
-                    });
-                    TMP_Text styleText = styleButton.GetComponentInChildren<TMP_Text>(true);
-                    float textWidth = styleText == null ? 160 : styleText.GetPreferredValues(option.label).x;
-                    SGModUIResources.Place(styleButton, 48, 4, Mathf.Clamp(textWidth + 56, 160, 1400), 56);
+                        StyleOption selected = groupStyles[item];
+                        float x = 8f + (item - start) * (tileSize + tileGap);
+                        Button styleButton = SGModUIResources._.CreateButton(iconRow, "", x, 4, tileSize, tileSize, () =>
+                        {
+                            picker.select?.Invoke(selected);
+                            CloseStylePicker();
+                        }, 18f);
+                        styleButton.name = "Keep Style Preview " + selected.label;
+                        Image buttonGraphic = styleButton.GetComponent<Image>();
+                        if (buttonGraphic != null)
+                        {
+                            buttonGraphic.color = new Color(1f, 1f, 1f, 0f);
+                            styleButton.targetGraphic = null;
+                        }
+                        TMP_Text styleText = styleButton.GetComponentInChildren<TMP_Text>(true);
+                        if (styleText != null) styleText.text = selected.id == null ? "Default" : string.Empty;
+                        bool isSelected = IsSelectedStyle(picker.selectedChoice, selected);
+
+                        ToolTipTrigger tooltip = styleButton.gameObject.AddComponent<ToolTipTrigger>();
+                        tooltip.tooltipID = -2;
+                        tooltip.targetRect = styleButton.GetComponent<RectTransform>();
+                        tooltip.detail = () => string.IsNullOrEmpty(selected.group)
+                            ? selected.label
+                            : selected.label + "\nGroup: " + selected.group;
+
+                        if (!string.IsNullOrEmpty(selected.id))
+                        {
+                            Image maskImage = SGModUIResources._.CreateImage(iconRow, GetRoundedPreviewMask(), x + 12f, 12f, previewSize, previewSize);
+                            maskImage.name = "Keep Style Rounded Preview Mask " + selected.label;
+                            Mask mask = maskImage.gameObject.AddComponent<Mask>();
+                            mask.showMaskGraphic = false;
+                            GameObject previewObject = new GameObject("Keep Style Preview Image " + selected.label, typeof(RectTransform), typeof(Image));
+                            previewObject.transform.SetParent(maskImage.transform, false);
+                            RectTransform previewRect = previewObject.GetComponent<RectTransform>();
+                            previewRect.anchorMin = Vector2.zero;
+                            previewRect.anchorMax = Vector2.one;
+                            previewRect.offsetMin = Vector2.zero;
+                            previewRect.offsetMax = Vector2.zero;
+                            Image preview = previewObject.GetComponent<Image>();
+                            preview.raycastTarget = false;
+                            RequestStylePreview(selected, sprite =>
+                            {
+                                if (preview == null || sprite == null) return;
+                                preview.sprite = sprite;
+                                preview.color = Color.white;
+                                preview.preserveAspect = true;
+                            });
+                            if (isSelected) AddPickerOutline(iconRow, x + 8f, 8f, tileSize - 16f, tileSize - 16f);
+                        }
+                        else if (isSelected) AddPickerOutline(iconRow, x + 8f, 8f, tileSize - 16f, tileSize - 16f);
+                    }
                 }
+            }
+            Canvas.ForceUpdateCanvases();
+            LayoutRebuilder.ForceRebuildLayoutImmediate(picker.rows);
+            if (selectedGroupRow != null) AddPanelOutline(selectedGroupRow);
+        }
+
+        private static bool IsSelectedStyle(StyleChoice choice, StyleOption option)
+        {
+            if (choice == null) return option.id == null && !option.entireGroup;
+            if (choice.entireGroup) return option.entireGroup && choice.group == option.group;
+            if (option.id == null) return string.IsNullOrEmpty(choice.id) && string.IsNullOrEmpty(choice.group);
+            return !string.IsNullOrEmpty(choice.id) && choice.id == option.id;
+        }
+
+        private static Sprite GetRoundedPreviewMask()
+        {
+            if (roundedPreviewMask != null) return roundedPreviewMask;
+            Texture2D texture = new Texture2D(256, 256, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            const float radius = 28f;
+            for (int y = 0; y < 256; y++)
+            for (int x = 0; x < 256; x++)
+            {
+                float dx = Mathf.Max(Mathf.Max(radius - x, 0), x - (255f - radius));
+                float dy = Mathf.Max(Mathf.Max(radius - y, 0), y - (255f - radius));
+                bool insideCorner = dx == 0 || dy == 0 || dx * dx + dy * dy <= radius * radius;
+                texture.SetPixel(x, y, insideCorner ? Color.white : Color.clear);
+            }
+            texture.Apply();
+            roundedPreviewMask = Sprite.Create(texture, new Rect(0, 0, 256, 256), new Vector2(.5f, .5f), 100f);
+            roundedPreviewMask.hideFlags = HideFlags.HideAndDontSave;
+            return roundedPreviewMask;
+        }
+
+        private static Sprite GetSelectedPreviewOutline()
+        {
+            if (selectedPreviewOutline != null) return selectedPreviewOutline;
+            Texture2D texture = new Texture2D(256, 256, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            Color[] transparentPixels = new Color[256 * 256];
+            texture.SetPixels(transparentPixels);
+            Color gold = new Color(1f, .72f, .28f, .98f);
+            const int inset = 5;
+            const int thickness = 3;
+            const int dash = 11;
+            const int gap = 7;
+            for (int axis = 0; axis < 256; axis++)
+            {
+                if ((axis % (dash + gap)) >= dash) continue;
+                for (int offset = 0; offset < thickness; offset++)
+                {
+                    texture.SetPixel(axis, inset + offset, gold);
+                    texture.SetPixel(axis, 255 - inset - offset, gold);
+                    texture.SetPixel(inset + offset, axis, gold);
+                    texture.SetPixel(255 - inset - offset, axis, gold);
+                }
+            }
+            texture.Apply();
+            selectedPreviewOutline = Sprite.Create(texture, new Rect(0, 0, 256, 256), new Vector2(.5f, .5f), 100f);
+            selectedPreviewOutline.hideFlags = HideFlags.HideAndDontSave;
+            return selectedPreviewOutline;
+        }
+
+        private static void AddPickerOutline(RectTransform parent, float x, float y, float width, float height)
+        {
+            Image outline = SGModUIResources._.CreateImage(parent, GetSelectedPreviewOutline(), x, y, width, height);
+            outline.name = "Keep Style Selected Dashed Gold Outline";
+            outline.raycastTarget = false;
+            outline.preserveAspect = false;
+        }
+
+        private static void AddPanelOutline(RectTransform panel)
+        {
+            if (panel == null) return;
+            float panelWidth = panel.rect.width;
+            float panelHeight = panel.rect.height;
+            if (panelWidth < 1 && panel.parent is RectTransform parent) panelWidth = parent.rect.width;
+            if (panelHeight < 1) panelHeight = 64;
+            int width = Mathf.Max(1, Mathf.RoundToInt(panelWidth));
+            int height = Mathf.Max(1, Mathf.RoundToInt(panelHeight));
+            Texture2D texture = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            texture.SetPixels(new Color[width * height]);
+            Color gold = new Color(1f, .72f, .28f, .98f);
+            const int inset = 2;
+            const int thickness = 2;
+            const int dash = 10;
+            const int gap = 8;
+            for (int x = inset; x < width - inset; x++)
+            {
+                if ((x - inset) % (dash + gap) >= dash) continue;
+                for (int line = 0; line < thickness; line++)
+                {
+                    texture.SetPixel(x, inset + line, gold);
+                    texture.SetPixel(x, height - inset - 1 - line, gold);
+                }
+            }
+            for (int y = inset; y < height - inset; y++)
+            {
+                if ((y - inset) % (dash + gap) >= dash) continue;
+                for (int line = 0; line < thickness; line++)
+                {
+                    texture.SetPixel(inset + line, y, gold);
+                    texture.SetPixel(width - inset - 1 - line, y, gold);
+                }
+            }
+            texture.Apply();
+            Sprite frame = Sprite.Create(texture, new Rect(0, 0, width, height), new Vector2(.5f, .5f), 100f);
+            frame.hideFlags = HideFlags.HideAndDontSave;
+
+            GameObject borderObject = new GameObject("Keep Style Selected Group Frame", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(LayoutElement));
+            borderObject.transform.SetParent(panel, false);
+            RectTransform borderRect = borderObject.GetComponent<RectTransform>();
+            borderRect.anchorMin = Vector2.zero;
+            borderRect.anchorMax = Vector2.one;
+            borderRect.offsetMin = Vector2.zero;
+            borderRect.offsetMax = Vector2.zero;
+            borderObject.GetComponent<LayoutElement>().ignoreLayout = true;
+            Image border = borderObject.GetComponent<Image>();
+            border.sprite = frame;
+            border.color = Color.white;
+            border.preserveAspect = false;
+            border.raycastTarget = false;
+        }
+
+        private static void CreateDisclosureButton(RectTransform parent, bool collapsed, UnityEngine.Events.UnityAction onClick)
+        {
+            GameObject arrowObject = new GameObject("Keep Style Group Disclosure", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(Button));
+            arrowObject.transform.SetParent(parent, false);
+            LayoutElement layout = arrowObject.AddComponent<LayoutElement>();
+            layout.minWidth = 44;
+            layout.preferredWidth = 44;
+            layout.minHeight = 44;
+            layout.preferredHeight = 44;
+
+            Image image = arrowObject.GetComponent<Image>();
+            image.sprite = GetGroupArrow(collapsed);
+            image.color = ColorManager._.lightWhiteSG;
+            image.preserveAspect = true;
+
+            Button button = arrowObject.GetComponent<Button>();
+            button.targetGraphic = image;
+            button.transition = Selectable.Transition.None;
+            button.navigation = new Navigation { mode = Navigation.Mode.None };
+            button.onClick.AddListener(onClick);
+        }
+
+        private static Sprite GetGroupArrow(bool collapsed)
+        {
+            if (collapsed && collapsedGroupArrow != null) return collapsedGroupArrow;
+            if (!collapsed && expandedGroupArrow != null) return expandedGroupArrow;
+
+            Texture2D texture = new Texture2D(32, 32, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            texture.SetPixels(new Color[32 * 32]);
+            Vector2 a = collapsed ? new Vector2(10, 7) : new Vector2(7, 21);
+            Vector2 b = collapsed ? new Vector2(10, 25) : new Vector2(25, 21);
+            Vector2 c = collapsed ? new Vector2(23, 16) : new Vector2(16, 8);
+            Color arrowColor = new Color(1f, .72f, .28f, 1f);
+            for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++)
+            {
+                Vector2 p = new Vector2(x + .5f, y + .5f);
+                float d1 = Cross(b - a, p - a);
+                float d2 = Cross(c - b, p - b);
+                float d3 = Cross(a - c, p - c);
+                if ((d1 >= 0 && d2 >= 0 && d3 >= 0) || (d1 <= 0 && d2 <= 0 && d3 <= 0))
+                    texture.SetPixel(x, y, arrowColor);
+            }
+            texture.Apply();
+            Sprite sprite = Sprite.Create(texture, new Rect(0, 0, 32, 32), new Vector2(.5f, .5f), 100f);
+            sprite.hideFlags = HideFlags.HideAndDontSave;
+            if (collapsed) collapsedGroupArrow = sprite;
+            else expandedGroupArrow = sprite;
+            return sprite;
+        }
+
+        private static float Cross(Vector2 a, Vector2 b)
+        {
+            return a.x * b.y - a.y * b.x;
+        }
+
+        private void RequestStylePreview(StyleOption option, Action<Sprite> ready)
+        {
+            if (option == null || string.IsNullOrEmpty(option.id) || ready == null) return;
+            BuildingSets family = option.family;
+            if (family == null)
+            {
+                ready(null);
+                return;
+            }
+
+            string version = StyleModVersion(option.id);
+            string key = SGModBuilding.FamilyKey(family) + "|" + option.id + "|" + version;
+            if (stylePreviewCache.TryGetValue(key, out Sprite cached) && cached != null)
+            {
+                ready(cached);
+                return;
+            }
+
+            string settingsRoot = string.IsNullOrEmpty(SettingsFolder)
+                ? Path.Combine(Application.persistentDataPath, "KeepStyle")
+                : SettingsFolder;
+            string folder = Path.Combine(settingsRoot, "style-previews");
+            string path = Path.Combine(folder, Uri.EscapeDataString(key) + ".png");
+            if (File.Exists(path))
+            {
+                try
+                {
+                    Sprite saved = SGModAPI.LoadSprite(path);
+                    if (saved != null)
+                    {
+                        stylePreviewCache[key] = saved;
+                        ready(saved);
+                        return;
+                    }
+                }
+                catch (Exception) { }
+            }
+
+            if (stylePreviewCallbacks.TryGetValue(key, out List<Action<Sprite>> callbacks))
+            {
+                callbacks.Add(ready);
+                return;
+            }
+
+            UIPreviewGenerator generator = UIPreviewGenerator._;
+            if (generator == null)
+            {
+                ready(null);
+                return;
+            }
+
+            stylePreviewCallbacks[key] = new List<Action<Sprite>> { ready };
+            stylePreviewQueue.Enqueue(new StylePreviewRequest { key = key, path = path, family = family, index = option.index });
+            if (!stylePreviewQueueRunning)
+            {
+                stylePreviewQueueRunning = true;
+                generator.StartCoroutine(GenerateStylePreviews());
             }
         }
 
-        private static Button CreateGroupButton(RectTransform row, string text, UnityEngine.Events.UnityAction onClick)
+        private IEnumerator GenerateStylePreviews()
+        {
+            while (stylePreviewQueue.Count > 0)
+            {
+                StylePreviewRequest request = stylePreviewQueue.Dequeue();
+                Sprite sprite = null;
+                SGModPreview preview = null;
+                try
+                {
+                    SGModItem item = new SGModItem { name = "Keep Style Preview", category = "building" };
+                    item.Set("family", SGModBuilding.FamilyKey(request.family));
+                    item.Set("template", request.index.ToString(CultureInfo.InvariantCulture));
+                    if (!new SGModBuildingCategory().Preview(item, Mod, out preview, out string error))
+                        preview = null;
+                }
+                catch (Exception)
+                {
+                    preview = null;
+                }
+
+                if (preview != null)
+                {
+                    if (preview.mesh != null && preview.material != null)
+                    {
+                        UIPreviewGenerator generator = UIPreviewGenerator._;
+                        if (generator != null)
+                        {
+                            yield return generator.CapturePreviewCoroutine(preview.mesh, preview.material, 256, 3f, captured => sprite = captured,
+                                preview.rotationY, 0f, null, preview.glass, 0f);
+                        }
+                    }
+                    preview.Dispose();
+                }
+
+                if (sprite != null)
+                {
+                    stylePreviewCache[request.key] = sprite;
+                    try
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(request.path));
+                        File.WriteAllBytes(request.path, sprite.texture.EncodeToPNG());
+                    }
+                    catch (Exception) { }
+                }
+                CompleteStylePreview(request.key, sprite);
+                yield return null;
+            }
+            stylePreviewQueueRunning = false;
+        }
+
+        private void CompleteStylePreview(string key, Sprite sprite)
+        {
+            if (!stylePreviewCallbacks.TryGetValue(key, out List<Action<Sprite>> callbacks)) return;
+            stylePreviewCallbacks.Remove(key);
+            foreach (Action<Sprite> callback in callbacks)
+            {
+                try { callback?.Invoke(sprite); }
+                catch (Exception) { }
+            }
+        }
+
+        private static string StyleModVersion(string styleId)
+        {
+            int separator = styleId.IndexOf('/');
+            if (separator <= 0) return "0";
+            string modId = styleId.Substring(0, separator);
+            SGMod mod = SGModManager.Mods.Find(candidate => candidate.manifest != null && candidate.manifest.id == modId);
+            return mod?.manifest?.version ?? "0";
+        }
+
+        private static void CreateGroupHeader(RectTransform row)
         {
             Image background = row.gameObject.AddComponent<Image>();
-            background.color = new Color(0.06f, 0.12f, 0.14f, 0.96f);
-            Button button = row.gameObject.AddComponent<Button>();
-            button.targetGraphic = background;
-            button.transition = Selectable.Transition.ColorTint;
-            ColorBlock colors = button.colors;
-            colors.normalColor = new Color(0.06f, 0.12f, 0.14f, 0.96f);
-            colors.highlightedColor = new Color(0.12f, 0.22f, 0.24f, 0.98f);
-            colors.pressedColor = colors.highlightedColor;
-            colors.selectedColor = colors.normalColor;
-            button.colors = colors;
-            button.onClick.AddListener(onClick);
-
-            TextMeshProUGUI label = SGModUIResources._.CreateLabel(row, text, 24, 0, 1400, 64);
-            label.fontStyle = FontStyles.Bold;
-            label.color = ColorManager._.lightWhiteSG;
-            return button;
+            background.color = new Color(0.08f, 0.16f, 0.18f, 0.92f);
+            background.raycastTarget = false;
+            HorizontalLayoutGroup layout = row.gameObject.AddComponent<HorizontalLayoutGroup>();
+            layout.padding = new RectOffset(10, 10, 0, 0);
+            layout.spacing = 8;
+            layout.childAlignment = TextAnchor.MiddleLeft;
+            layout.childControlWidth = true;
+            layout.childControlHeight = true;
+            layout.childForceExpandWidth = false;
+            layout.childForceExpandHeight = false;
         }
 
         private void CloseStylePicker()
@@ -1105,8 +1533,9 @@ namespace KeepStyle
             List<string> labels = new List<string>();
             List<string> groups = new List<string>();
             if (!TryGetStyleOptions(lot, ids, labels, groups)) return false;
+            BuildingSets family = Assets._.GetBuildingSets(lot);
             for (int i = 0; i < ids.Count; i++)
-                options.Add(new StyleOption { id = ids[i], label = labels[i], group = groups[i], index = i });
+                options.Add(new StyleOption { id = ids[i], label = labels[i], group = groups[i], index = i, family = family });
             return true;
         }
 
@@ -1212,7 +1641,7 @@ namespace KeepStyle
                 SGMod mod = SGModManager.Mods.Find(candidate => candidate.manifest != null && candidate.manifest.id == modId);
                 return NormalStyleName(mod == null ? modId : mod.Title);
             }
-            return "In-Game";
+            return BuiltInGroupName;
         }
 
         private static string NormalStyleName(string value)
