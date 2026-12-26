@@ -16,6 +16,12 @@ namespace KeepStyle
     public sealed class KeepStyleMod : SGCodeMod
     {
         [Serializable]
+        public sealed class Settings
+        {
+            public bool allowShorterSteppedBuildings;
+        }
+
+        [Serializable]
         private sealed class SaveData
         {
             public List<StyleRule> keepStyles = new List<StyleRule>();
@@ -227,6 +233,9 @@ namespace KeepStyle
         }
 
         public static KeepStyleMod Instance;
+        [ThreadStatic] private static LotUnit steppedSectionContextLot;
+        [ThreadStatic] private static int? steppedSectionContextFloors;
+        public Settings settings;
 
         private readonly Dictionary<int, string> keepStyles = new Dictionary<int, string>();
         private readonly Dictionary<int, string> pendingStyles = new Dictionary<int, string>();
@@ -286,10 +295,21 @@ namespace KeepStyle
         public override void OnLoad()
         {
             Instance = this;
+            settings = SGModSettings.Load<Settings>(this);
             LoadCollapsedStyleGroupsFromPrefs();
             Harmony.PatchAll(typeof(KeepStyleMod).Assembly);
             SGModAPI.LotBuilt += OnLotBuilt;
             SGModAPI.LotRemoved += OnLotRemoved;
+        }
+
+        public override void OnSettingsUI(SGModSettingsUI ui)
+        {
+            ui.AddHeader("Keep Style");
+            ui.AddToggle("Allow shorter stepped buildings", settings.allowShorterSteppedBuildings, enabled =>
+            {
+                settings.allowShorterSteppedBuildings = enabled;
+                SGModSettings.Save(this, settings);
+            });
         }
 
         public override void OnSceneReady()
@@ -3166,6 +3186,88 @@ namespace KeepStyle
         public static void MarkConstructionSelectionChanged()
         {
             if (Instance != null) Instance.constructionRevision++;
+        }
+
+        private static bool UsesSingleFloorSteps(EstateType estate)
+        {
+            return EstateUtils.FloorsPerBlock(estate, 1) == 1;
+        }
+
+        [HarmonyPatch(typeof(EstateUtils), nameof(EstateUtils.GetMinFloorRealForPodium))]
+        private static class ShorterSteppedPodiumThresholdPatch
+        {
+            private static bool Prefix(LotUnit lu, ref int __result)
+            {
+                if (Instance?.settings?.allowShorterSteppedBuildings != true) return true;
+                __result = UsesSingleFloorSteps(lu.estate) ? 3 : 4;
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(EstateUtils), nameof(EstateUtils.GetMinFloorRealForSetback))]
+        private static class ShorterSteppedSetbackThresholdPatch
+        {
+            private static bool Prefix(LotUnit lu, ref int __result)
+            {
+                if (Instance?.settings?.allowShorterSteppedBuildings != true) return true;
+                __result = UsesSingleFloorSteps(lu.estate) ? 5 : 6;
+                return false;
+            }
+        }
+
+        [HarmonyPatch(typeof(EstateUtils), nameof(EstateUtils.GetSetbackCountHeight))]
+        private static class ShorterSteppedTopSectionPatch
+        {
+            private static void Postfix(ref int __result)
+            {
+                if (Instance?.settings?.allowShorterSteppedBuildings != true) return;
+                LotUnit lot = steppedSectionContextLot;
+                if (lot == null) return;
+                int floors = steppedSectionContextFloors ?? lot.data.floorsReal;
+                bool singleFloorSteps = UsesSingleFloorSteps(lot.estate);
+                int podiumFloors = singleFloorSteps ? 1 : 2;
+                int divisor = singleFloorSteps ? 3 : 6;
+                __result = Mathf.Max(1, Mathf.CeilToInt((floors - podiumFloors) / (float)divisor));
+            }
+        }
+
+        [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.BlockDataOf))]
+        private static class BlockDataSectionContextPatch
+        {
+            private static void Prefix(LotUnit lu, out (LotUnit lot, int? floors) __state)
+            {
+                __state = (steppedSectionContextLot, steppedSectionContextFloors);
+                steppedSectionContextLot = lu;
+                steppedSectionContextFloors = lu.data.floorsReal;
+            }
+
+            private static Exception Finalizer(Exception __exception, (LotUnit lot, int? floors) __state)
+            {
+                steppedSectionContextLot = __state.lot;
+                steppedSectionContextFloors = __state.floors;
+                return __exception;
+            }
+        }
+
+        [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.CountInhabitedBlocks), new[]
+        {
+            typeof(LotUnit), typeof(EstateType), typeof(int), typeof(ValueTuple<int, int, int>)
+        })]
+        private static class CountBlockSectionContextPatch
+        {
+            private static void Prefix(LotUnit lu, int floors, out (LotUnit lot, int? floors) __state)
+            {
+                __state = (steppedSectionContextLot, steppedSectionContextFloors);
+                steppedSectionContextLot = lu;
+                steppedSectionContextFloors = floors;
+            }
+
+            private static Exception Finalizer(Exception __exception, (LotUnit lot, int? floors) __state)
+            {
+                steppedSectionContextLot = __state.lot;
+                steppedSectionContextFloors = __state.floors;
+                return __exception;
+            }
         }
 
         [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.ConstructBlockData))]
