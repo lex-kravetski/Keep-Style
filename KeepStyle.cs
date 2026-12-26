@@ -3,10 +3,12 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Reflection.Emit;
 using HarmonyLib;
 using TMPro;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.UI;
 
 namespace KeepStyle
@@ -19,6 +21,10 @@ namespace KeepStyle
             public List<StyleRule> keepStyles = new List<StyleRule>();
             public List<StyleRule> pendingStyles = new List<StyleRule>();
             public List<ZoneStyleRule> constructionStyles = new List<ZoneStyleRule>();
+            public List<PaletteRule> lotPalettes = new List<PaletteRule>();
+            public List<ZonePaletteRule> constructionPalettes = new List<ZonePaletteRule>();
+            public List<LotColorRule> lotColors = new List<LotColorRule>();
+            public List<ZoneColorRule> constructionColors = new List<ZoneColorRule>();
             public List<LotContext> lotContexts = new List<LotContext>();
             public List<GroupState> styleGroups = new List<GroupState>();
         }
@@ -46,6 +52,44 @@ namespace KeepStyle
         }
 
         [Serializable]
+        private sealed class PaletteRule
+        {
+            public int lotIndex;
+            public int paletteIndex;
+        }
+
+        [Serializable]
+        private sealed class ZonePaletteRule
+        {
+            public int zoneType;
+            public int paletteIndex;
+            public string context;
+        }
+
+        [Serializable]
+        private sealed class LotColorRule
+        {
+            public int lotIndex;
+            public int primary = -1;
+            public int secondary = -1;
+        }
+
+        [Serializable]
+        private sealed class ZoneColorRule
+        {
+            public int zoneType;
+            public string context;
+            public int primary = -1;
+            public int secondary = -1;
+        }
+
+        private sealed class ColorChoice
+        {
+            public int primary = -1;
+            public int secondary = -1;
+        }
+
+        [Serializable]
         private sealed class GroupState
         {
             public string group;
@@ -56,6 +100,12 @@ namespace KeepStyle
         private sealed class StyleGroupSettings
         {
             public List<GroupState> groups = new List<GroupState>();
+            public bool hasPickerPosition;
+            public float pickerX;
+            public float pickerY;
+            public List<ZoneStyleRule> constructionStyles = new List<ZoneStyleRule>();
+            public List<ZonePaletteRule> constructionPalettes = new List<ZonePaletteRule>();
+            public List<ZoneColorRule> constructionColors = new List<ZoneColorRule>();
         }
 
         private sealed class ConstructionUi
@@ -75,6 +125,7 @@ namespace KeepStyle
             public string tooltip;
             public string tooltipChoice;
             public BuildingSets tooltipFamily;
+            public List<StyleOption> tooltipStyles;
             public readonly List<string> ids = new List<string>();
             public readonly List<string> labels = new List<string>();
             public readonly List<string> groups = new List<string>();
@@ -129,10 +180,25 @@ namespace KeepStyle
         {
             public GameObject window;
             public RectTransform rows;
+            public ScrollRect scroll;
             public List<StyleOption> options;
             public Action<StyleOption> select;
             public StyleChoice selectedChoice;
             public float availableWidth;
+            public int paletteIndex;
+            public TMP_Dropdown paletteDropdown;
+            public Transform paletteCaption;
+            public Action<int> paletteChanged;
+            public int primaryColor = -1;
+            public int secondaryColor = -1;
+            public Action<int, int, bool> colorsChanged;
+            public Action randomGroup;
+            public bool showRandom;
+            public Button randomButton;
+            public RectTransform primaryHandle;
+            public RectTransform secondaryHandle;
+            public RectTransform primaryTrack;
+            public RectTransform secondaryTrack;
             public readonly Dictionary<string, bool> collapsed = new Dictionary<string, bool>();
         }
 
@@ -144,12 +210,34 @@ namespace KeepStyle
             public int index;
         }
 
+        private sealed class StyleTooltipPreview
+        {
+            public RectTransform panel;
+            public string key;
+            public bool nativeTextEnabled;
+            public bool nativeBackgroundEnabled;
+            public bool nativeStateCaptured;
+        }
+
+        private sealed class TooltipPaletteState
+        {
+            public int paletteIndex;
+            public int primaryColor = -1;
+            public int secondaryColor = -1;
+        }
+
         public static KeepStyleMod Instance;
 
         private readonly Dictionary<int, string> keepStyles = new Dictionary<int, string>();
         private readonly Dictionary<int, string> pendingStyles = new Dictionary<int, string>();
         private readonly Dictionary<int, string> constructionStyles = new Dictionary<int, string>();
         private readonly Dictionary<string, string> contextualConstructionStyles = new Dictionary<string, string>();
+        private readonly Dictionary<int, int> lotPalettes = new Dictionary<int, int>();
+        private readonly Dictionary<int, int> constructionPalettes = new Dictionary<int, int>();
+        private readonly Dictionary<string, int> contextualConstructionPalettes = new Dictionary<string, int>();
+        private readonly Dictionary<int, ColorChoice> lotColorChoices = new Dictionary<int, ColorChoice>();
+        private readonly Dictionary<int, ColorChoice> constructionColorChoices = new Dictionary<int, ColorChoice>();
+        private readonly Dictionary<string, ColorChoice> contextualConstructionColorChoices = new Dictionary<string, ColorChoice>();
         private readonly Dictionary<int, string> lotContexts = new Dictionary<int, string>();
         private readonly Dictionary<string, bool> collapsedStyleGroups = new Dictionary<string, bool>();
         private readonly Dictionary<LotDesigner, ConstructionUi> constructionUIs = new Dictionary<LotDesigner, ConstructionUi>();
@@ -157,6 +245,14 @@ namespace KeepStyle
         private readonly HashSet<Census> placedKeepToggles = new HashSet<Census>();
         private readonly Dictionary<Census, Button> censusStyleButtons = new Dictionary<Census, Button>();
         private readonly Dictionary<Census, string> censusStyleTooltips = new Dictionary<Census, string>();
+        private readonly Dictionary<Census, List<StyleOption>> censusTooltipStyles = new Dictionary<Census, List<StyleOption>>();
+        private readonly Dictionary<ToolTipTrigger, Func<List<StyleOption>>> styleTooltipOptions = new Dictionary<ToolTipTrigger, Func<List<StyleOption>>>();
+        private readonly Dictionary<ToolTipTrigger, Func<bool>> styleTooltipGroupSelection = new Dictionary<ToolTipTrigger, Func<bool>>();
+        private readonly Dictionary<ToolTipTrigger, Func<TooltipPaletteState>> styleTooltipPalettes = new Dictionary<ToolTipTrigger, Func<TooltipPaletteState>>();
+        private readonly Dictionary<ToolTip, StyleTooltipPreview> styleTooltipImages = new Dictionary<ToolTip, StyleTooltipPreview>();
+        private static readonly MethodInfo TooltipReposition = AccessTools.Method(typeof(ToolTip), "SetFixedPosition");
+        private static readonly FieldInfo CensusColorSliderA = AccessTools.Field(typeof(Census), "sliderColorA");
+        private static readonly FieldInfo CensusColorSliderB = AccessTools.Field(typeof(Census), "sliderColorB");
         private readonly Dictionary<LotUnit, int> appliedConstructionRevisions = new Dictionary<LotUnit, int>();
         private readonly HashSet<int> redesigningLots = new HashSet<int>();
         private readonly Dictionary<string, Sprite> stylePreviewCache = new Dictionary<string, Sprite>();
@@ -166,6 +262,8 @@ namespace KeepStyle
         private static Sprite selectedPreviewOutline;
         private static Sprite collapsedGroupArrow;
         private static Sprite expandedGroupArrow;
+        private static Sprite solidTooltipSprite;
+        private static readonly FieldInfo DropdownPopupField = AccessTools.Field(typeof(TMP_Dropdown), "m_Dropdown");
 
         private int constructionRevision;
         private StylePicker stylePicker;
@@ -179,6 +277,8 @@ namespace KeepStyle
         private static ServiceType contextService;
         private static int contextIndustryFlags;
         private static readonly Dictionary<string, StyleOption> styleDisplayCache = new Dictionary<string, StyleOption>();
+        private Vector2 stylePickerPosition;
+        private bool hasStylePickerPosition;
         private const string CollapsedGroupsPrefsKey = "KeepStyle.CollapsedStyleGroups";
         private const string LegacyCollapsedGroupsPrefsKey = "FixedStyle.CollapsedStyleGroups";
         private const string StyleGroupSettingsFileName = "style-groups.json";
@@ -204,12 +304,24 @@ namespace KeepStyle
             pendingStyles.Clear();
             constructionStyles.Clear();
             contextualConstructionStyles.Clear();
+            lotPalettes.Clear();
+            constructionPalettes.Clear();
+            contextualConstructionPalettes.Clear();
+            lotColorChoices.Clear();
+            constructionColorChoices.Clear();
+            contextualConstructionColorChoices.Clear();
             lotContexts.Clear();
+            LoadConstructionPreferencesFromFile();
             constructionUIs.Clear();
             keepToggles.Clear();
             placedKeepToggles.Clear();
             censusStyleButtons.Clear();
             censusStyleTooltips.Clear();
+            censusTooltipStyles.Clear();
+            styleTooltipOptions.Clear();
+            styleTooltipGroupSelection.Clear();
+            styleTooltipPalettes.Clear();
+            styleTooltipImages.Clear();
             appliedConstructionRevisions.Clear();
             redesigningLots.Clear();
             constructionRevision = 0;
@@ -252,6 +364,10 @@ namespace KeepStyle
                 LoadRules(data.keepStyles, keepStyles);
                 LoadRules(data.pendingStyles, pendingStyles);
                 LoadZoneStyles(data.constructionStyles, constructionStyles);
+                LoadPaletteRules(data.lotPalettes, lotPalettes);
+                LoadZonePalettes(data.constructionPalettes, constructionPalettes, contextualConstructionPalettes);
+                LoadLotColors(data.lotColors, lotColorChoices);
+                LoadZoneColors(data.constructionColors, constructionColorChoices, contextualConstructionColorChoices);
                 if (data.constructionStyles != null)
                     foreach (ZoneStyleRule rule in data.constructionStyles)
                         if (rule != null && !string.IsNullOrEmpty(rule.context))
@@ -261,24 +377,31 @@ namespace KeepStyle
                         if (rule != null && rule.lotIndex >= 0 && !string.IsNullOrEmpty(rule.context))
                             lotContexts[rule.lotIndex] = rule.context;
                 LoadMissingGroupStates(data.styleGroups, collapsedStyleGroups);
+                SaveCollapsedStyleGroupsToFile();
             }
-            catch (Exception exception)
-            {
-                LogError("Could not load styles.json: " + exception);
-            }
+            catch (Exception) { }
         }
 
         public override void OnSave(string folder)
         {
+            if (stylePicker?.window != null) CaptureStylePickerPosition(stylePicker.window.transform as RectTransform);
             SaveData data = new SaveData
             {
                 keepStyles = ToRules(keepStyles),
                 pendingStyles = ToRules(pendingStyles),
                 constructionStyles = ToZoneRules(constructionStyles),
+                lotPalettes = ToPaletteRules(lotPalettes),
+                constructionPalettes = ToZonePaletteRules(constructionPalettes),
+                lotColors = ToLotColors(lotColorChoices),
+                constructionColors = ToZoneColors(constructionColorChoices),
                 styleGroups = ToGroupStates(collapsedStyleGroups)
             };
             foreach (KeyValuePair<string, string> pair in contextualConstructionStyles)
                 data.constructionStyles.Add(new ZoneStyleRule { context = pair.Key, styleId = pair.Value });
+            foreach (KeyValuePair<string, int> pair in contextualConstructionPalettes)
+                data.constructionPalettes.Add(new ZonePaletteRule { context = pair.Key, paletteIndex = pair.Value });
+            foreach (KeyValuePair<string, ColorChoice> pair in contextualConstructionColorChoices)
+                data.constructionColors.Add(new ZoneColorRule { context = pair.Key, primary = pair.Value.primary, secondary = pair.Value.secondary });
             foreach (KeyValuePair<int, string> pair in lotContexts)
                 data.lotContexts.Add(new LotContext { lotIndex = pair.Key, context = pair.Value });
             File.WriteAllText(Path.Combine(folder, "styles.json"), JsonUtility.ToJson(data));
@@ -321,6 +444,77 @@ namespace KeepStyle
             return result;
         }
 
+        private static void LoadPaletteRules(List<PaletteRule> rules, Dictionary<int, int> target)
+        {
+            if (rules == null) return;
+            foreach (PaletteRule rule in rules)
+                if (rule != null && rule.lotIndex >= 0 && rule.paletteIndex >= 0)
+                    target[rule.lotIndex] = rule.paletteIndex;
+        }
+
+        private static List<PaletteRule> ToPaletteRules(Dictionary<int, int> source)
+        {
+            List<PaletteRule> result = new List<PaletteRule>(source.Count);
+            foreach (KeyValuePair<int, int> pair in source)
+                result.Add(new PaletteRule { lotIndex = pair.Key, paletteIndex = pair.Value });
+            return result;
+        }
+
+        private static void LoadZonePalettes(List<ZonePaletteRule> rules, Dictionary<int, int> byZone, Dictionary<string, int> byContext)
+        {
+            if (rules == null) return;
+            foreach (ZonePaletteRule rule in rules)
+            {
+                if (rule == null || rule.paletteIndex < 0) continue;
+                if (string.IsNullOrEmpty(rule.context)) byZone[rule.zoneType] = rule.paletteIndex;
+                else byContext[rule.context] = rule.paletteIndex;
+            }
+        }
+
+        private static List<ZonePaletteRule> ToZonePaletteRules(Dictionary<int, int> source)
+        {
+            List<ZonePaletteRule> result = new List<ZonePaletteRule>(source.Count);
+            foreach (KeyValuePair<int, int> pair in source)
+                result.Add(new ZonePaletteRule { zoneType = pair.Key, paletteIndex = pair.Value });
+            return result;
+        }
+
+        private static void LoadLotColors(List<LotColorRule> rules, Dictionary<int, ColorChoice> target)
+        {
+            if (rules == null) return;
+            foreach (LotColorRule rule in rules)
+                if (rule != null && rule.lotIndex >= 0)
+                    target[rule.lotIndex] = new ColorChoice { primary = rule.primary, secondary = rule.secondary };
+        }
+
+        private static List<LotColorRule> ToLotColors(Dictionary<int, ColorChoice> source)
+        {
+            List<LotColorRule> result = new List<LotColorRule>(source.Count);
+            foreach (KeyValuePair<int, ColorChoice> pair in source)
+                result.Add(new LotColorRule { lotIndex = pair.Key, primary = pair.Value.primary, secondary = pair.Value.secondary });
+            return result;
+        }
+
+        private static void LoadZoneColors(List<ZoneColorRule> rules, Dictionary<int, ColorChoice> byZone, Dictionary<string, ColorChoice> byContext)
+        {
+            if (rules == null) return;
+            foreach (ZoneColorRule rule in rules)
+            {
+                if (rule == null) continue;
+                ColorChoice choice = new ColorChoice { primary = rule.primary, secondary = rule.secondary };
+                if (string.IsNullOrEmpty(rule.context)) byZone[rule.zoneType] = choice;
+                else byContext[rule.context] = choice;
+            }
+        }
+
+        private static List<ZoneColorRule> ToZoneColors(Dictionary<int, ColorChoice> source)
+        {
+            List<ZoneColorRule> result = new List<ZoneColorRule>(source.Count);
+            foreach (KeyValuePair<int, ColorChoice> pair in source)
+                result.Add(new ZoneColorRule { zoneType = pair.Key, primary = pair.Value.primary, secondary = pair.Value.secondary });
+            return result;
+        }
+
         private static void LoadGroupStates(List<GroupState> states, Dictionary<string, bool> target)
         {
             if (states == null) return;
@@ -358,13 +552,16 @@ namespace KeepStyle
                 try
                 {
                     StyleGroupSettings fileSettings = JsonUtility.FromJson<StyleGroupSettings>(File.ReadAllText(path));
-                    if (fileSettings != null) LoadGroupStates(fileSettings.groups, collapsedStyleGroups);
+                    if (fileSettings != null)
+                    {
+                        LoadGroupStates(fileSettings.groups, collapsedStyleGroups);
+                        hasStylePickerPosition = fileSettings.hasPickerPosition;
+                        stylePickerPosition = new Vector2(fileSettings.pickerX, fileSettings.pickerY);
+                        LoadConstructionPreferences(fileSettings);
+                    }
                     return;
                 }
-                catch (Exception exception)
-                {
-                    LogWarning("Could not load style group settings file: " + exception.Message);
-                }
+                catch (Exception) { }
             }
 
             bool migratedLegacySettings = false;
@@ -378,10 +575,7 @@ namespace KeepStyle
                     if (data != null) LoadGroupStates(data.styleGroups, collapsedStyleGroups);
                     migratedLegacySettings = true;
                 }
-                catch (Exception exception)
-                {
-                    LogWarning("Could not load legacy collapsed style groups: " + exception.Message);
-                }
+                catch (Exception) { }
             }
             if (migratedLegacySettings) SaveCollapsedStyleGroupsToFile();
         }
@@ -393,19 +587,67 @@ namespace KeepStyle
             try
             {
                 Directory.CreateDirectory(directory);
-                StyleGroupSettings settings = new StyleGroupSettings { groups = ToGroupStates(collapsedStyleGroups) };
+                StyleGroupSettings settings = new StyleGroupSettings
+                {
+                    groups = ToGroupStates(collapsedStyleGroups),
+                    hasPickerPosition = hasStylePickerPosition,
+                    pickerX = stylePickerPosition.x,
+                    pickerY = stylePickerPosition.y,
+                    constructionStyles = ToZoneRules(constructionStyles),
+                    constructionPalettes = ToZonePaletteRules(constructionPalettes),
+                    constructionColors = ToZoneColors(constructionColorChoices)
+                };
+                foreach (KeyValuePair<string, string> pair in contextualConstructionStyles)
+                    settings.constructionStyles.Add(new ZoneStyleRule { context = pair.Key, styleId = pair.Value });
+                foreach (KeyValuePair<string, int> pair in contextualConstructionPalettes)
+                    settings.constructionPalettes.Add(new ZonePaletteRule { context = pair.Key, paletteIndex = pair.Value });
+                foreach (KeyValuePair<string, ColorChoice> pair in contextualConstructionColorChoices)
+                    settings.constructionColors.Add(new ZoneColorRule { context = pair.Key, primary = pair.Value.primary, secondary = pair.Value.secondary });
                 File.WriteAllText(path, JsonUtility.ToJson(settings));
             }
-            catch (Exception exception)
+            catch (Exception) { }
+        }
+
+        private void LoadConstructionPreferencesFromFile()
+        {
+            string path = Path.Combine(Application.persistentDataPath, "KeepStyle", StyleGroupSettingsFileName);
+            if (!File.Exists(path)) return;
+            try
             {
-                LogWarning("Could not save style group settings file: " + exception.Message);
+                StyleGroupSettings settings = JsonUtility.FromJson<StyleGroupSettings>(File.ReadAllText(path));
+                LoadConstructionPreferences(settings);
             }
+            catch (Exception) { }
+        }
+
+        private void LoadConstructionPreferences(StyleGroupSettings settings)
+        {
+            if (settings == null) return;
+            constructionStyles.Clear();
+            contextualConstructionStyles.Clear();
+            constructionPalettes.Clear();
+            contextualConstructionPalettes.Clear();
+            constructionColorChoices.Clear();
+            contextualConstructionColorChoices.Clear();
+            LoadZoneStyles(settings.constructionStyles, constructionStyles);
+            if (settings.constructionStyles != null)
+                foreach (ZoneStyleRule rule in settings.constructionStyles)
+                    if (rule != null && !string.IsNullOrEmpty(rule.context))
+                        contextualConstructionStyles[rule.context] = rule.styleId ?? string.Empty;
+            LoadZonePalettes(settings.constructionPalettes, constructionPalettes, contextualConstructionPalettes);
+            LoadZoneColors(settings.constructionColors, constructionColorChoices, contextualConstructionColorChoices);
         }
 
         private void OnLotBuilt(LotUnit lot)
         {
             if (lot == null) return;
             int lotIndex = lot.data.lotIndex;
+            if (lot.data.colors != null && lot.data.colors.Length > 0)
+                lotPalettes[lotIndex] = lot.data.colors[0].Item1;
+            if (lotContexts.TryGetValue(lotIndex, out string context) && contextualConstructionColorChoices.TryGetValue(context, out ColorChoice contextualColors))
+                lotColorChoices[lotIndex] = CopyColorChoice(contextualColors);
+            else if (constructionColorChoices.TryGetValue(ZoneType(lot.rci), out ColorChoice zoneColors))
+                lotColorChoices[lotIndex] = CopyColorChoice(zoneColors);
             if (!pendingStyles.TryGetValue(lotIndex, out string pendingStyle)) return;
 
             pendingStyles.Remove(lotIndex);
@@ -423,6 +665,8 @@ namespace KeepStyle
             keepStyles.Remove(lotIndex);
             pendingStyles.Remove(lotIndex);
             lotContexts.Remove(lotIndex);
+            lotPalettes.Remove(lotIndex);
+            lotColorChoices.Remove(lotIndex);
         }
 
         public void RemoveLotRules(LotUnit lot, bool keepForRedesign)
@@ -539,20 +783,215 @@ namespace KeepStyle
             else if (string.IsNullOrEmpty(styleId)) constructionStyles.Remove(zoneType);
             else constructionStyles[zoneType] = styleId;
             constructionRevision++;
+            SaveCollapsedStyleGroupsToFile();
+        }
+
+        private int GetConstructionPalette(LotDesigner designer, int fallback)
+        {
+            if (designer == null) return fallback;
+            string context = ConstructionContext(designer);
+            if (!string.IsNullOrEmpty(context) && contextualConstructionPalettes.TryGetValue(context, out int contextual))
+                return contextual;
+            return constructionPalettes.TryGetValue(ZoneType(designer.selectedRCI), out int palette) ? palette : fallback;
+        }
+
+        private ColorChoice GetConstructionColors(LotDesigner designer)
+        {
+            if (designer == null) return new ColorChoice();
+            string context = ConstructionContext(designer);
+            if (!string.IsNullOrEmpty(context) && contextualConstructionColorChoices.TryGetValue(context, out ColorChoice contextual))
+                return CopyColorChoice(contextual);
+            return constructionColorChoices.TryGetValue(ZoneType(designer.selectedRCI), out ColorChoice choice)
+                ? CopyColorChoice(choice) : new ColorChoice();
+        }
+
+        private void SetConstructionColors(LotDesigner designer, int primary, int secondary)
+        {
+            if (designer == null) return;
+            string context = ConstructionContext(designer);
+            ColorChoice choice = new ColorChoice { primary = primary, secondary = secondary };
+            if (!string.IsNullOrEmpty(context)) contextualConstructionColorChoices[context] = choice;
+            else constructionColorChoices[ZoneType(designer.selectedRCI)] = choice;
+            SaveCollapsedStyleGroupsToFile();
+        }
+
+        private void SetLotColors(LotUnit lot, int primary, int secondary)
+        {
+            if (lot?.data == null || lot.data.lotIndex < 0) return;
+            lotColorChoices[lot.data.lotIndex] = new ColorChoice { primary = primary, secondary = secondary };
+        }
+
+        private static ColorChoice CopyColorChoice(ColorChoice choice)
+        {
+            return choice == null ? new ColorChoice() : new ColorChoice { primary = choice.primary, secondary = choice.secondary };
+        }
+
+        private static ColorChoice GetColorsFromLot(LotUnit lot, int paletteIndex)
+        {
+            ColorChoice result = new ColorChoice();
+            if (lot?.data?.colors == null || lot.data.colors.Length <= 2 || ColorManager._?.wallColorSets == null ||
+                paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length) return result;
+            ColorSet palette = ColorManager._.wallColorSets[paletteIndex];
+            if (palette?.colorSet == null || palette.colorSet.Length == 0) return result;
+            result.primary = ResolveColorIndex(lot.data.colors[0], paletteIndex, palette);
+            result.secondary = ResolveColorIndex(lot.data.colors[2], paletteIndex, palette);
+            return result;
+        }
+
+        private static int ResolveColorIndex((byte, byte) lotColor, int paletteIndex, ColorSet palette)
+        {
+            if (lotColor.Item1 == paletteIndex && lotColor.Item2 < palette.colorSet.Length) return lotColor.Item2;
+            if (lotColor.Item1 < ColorManager._.wallColorSets.Length)
+            {
+                ColorSet source = ColorManager._.wallColorSets[lotColor.Item1];
+                if (source?.colorSet != null && lotColor.Item2 < source.colorSet.Length)
+                {
+                    Color color = source.colorSet[lotColor.Item2];
+                    for (int i = 0; i < palette.colorSet.Length; i++)
+                        if (palette.colorSet[i] == color) return i;
+                }
+            }
+            return -1;
+        }
+
+        private static void ApplyColorChoiceToLotData(LotUnit lot, int paletteIndex, ColorChoice choice)
+        {
+            if (lot?.data?.colors == null || lot.data.colors.Length <= 2 || ColorManager._?.wallColorSets == null ||
+                paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length || choice == null) return;
+            ColorSet palette = ColorManager._.wallColorSets[paletteIndex];
+            if (palette?.colorSet == null || palette.colorSet.Length == 0) return;
+            (byte, byte) primary = lot.data.colors[0];
+            (byte, byte) secondary = lot.data.colors[2];
+            if (choice.primary >= 0 && choice.primary < palette.colorSet.Length) primary = ((byte)paletteIndex, (byte)choice.primary);
+            if (choice.secondary >= 0 && choice.secondary < palette.colorSet.Length) secondary = ((byte)paletteIndex, (byte)choice.secondary);
+            lot.data.colors[0] = primary;
+            lot.data.colors[2] = secondary;
+        }
+
+        private void ApplyCensusColorChoice(Census census, int paletteIndex, int primary, int secondary)
+        {
+            LotUnit lot = GetCurrentLot(census);
+            if (lot?.data?.colors == null || lot.data.colors.Length <= 2 || ColorManager._?.wallColorSets == null ||
+                paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            ColorSet palette = ColorManager._.wallColorSets[paletteIndex];
+            if (palette?.colorSet == null || palette.colorSet.Length == 0) return;
+            int actualPrimary = primary < 0 || primary >= palette.colorSet.Length ? UnityEngine.Random.Range(0, palette.colorSet.Length) : primary;
+            int actualSecondary = secondary < 0 || secondary >= palette.colorSet.Length ? UnityEngine.Random.Range(0, palette.colorSet.Length) : secondary;
+            lot.data.colors[0] = ((byte)paletteIndex, (byte)actualPrimary);
+            lot.data.colors[2] = ((byte)paletteIndex, (byte)actualSecondary);
+            Slider sliderA = CensusColorSliderA?.GetValue(census) as Slider;
+            Slider sliderB = CensusColorSliderB?.GetValue(census) as Slider;
+            if (sliderA != null) sliderA.SetValueWithoutNotify(actualPrimary);
+            if (sliderB != null) sliderB.SetValueWithoutNotify(actualSecondary);
+            if (sliderA != null && sliderB != null)
+            {
+                census.ColorAChanged();
+                census.ColorBChanged();
+            }
+            else census.ChangeMeshColor();
+        }
+
+        private void SetConstructionPalette(LotDesigner designer, int paletteIndex)
+        {
+            if (designer == null || paletteIndex < 0) return;
+            string context = ConstructionContext(designer);
+            if (!string.IsNullOrEmpty(context)) contextualConstructionPalettes[context] = paletteIndex;
+            else constructionPalettes[ZoneType(designer.selectedRCI)] = paletteIndex;
+            SaveCollapsedStyleGroupsToFile();
+        }
+
+        private void SetLotPalette(LotUnit lot, int paletteIndex)
+        {
+            if (lot?.data == null || lot.data.lotIndex < 0 || paletteIndex < 0) return;
+            lotPalettes[lot.data.lotIndex] = paletteIndex;
+        }
+
+        private void CaptureConstructionPalette(LotDesigner designer)
+        {
+            if (designer?.colorDropdown != null)
+                SetConstructionPalette(designer, designer.colorDropdown.value);
+        }
+
+        private void CaptureLotPalette(Census census)
+        {
+            if (census?.colorPalette != null)
+                SetLotPalette(GetCurrentLot(census), census.colorPalette.value);
+        }
+
+        private void SyncConstructionPalette(LotDesigner designer, int paletteIndex)
+        {
+            if (designer == null || designer.colorDropdown == null || ColorManager._?.wallColorSets == null ||
+                paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            if (designer.colorDropdown.value == paletteIndex) return;
+            designer.colorDropdown.SetValueWithoutNotify(paletteIndex);
+            if (designer.paletteCaption != null) designer.PaletteChanged();
+        }
+
+        private void SyncCensusPalette(Census census, int paletteIndex)
+        {
+            if (census == null || ColorManager._?.wallColorSets == null || paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length)
+                return;
+            if (census.colorPalette != null)
+            {
+                if (census.colorPalette.value != paletteIndex)
+                {
+                    census.colorPalette.SetValueWithoutNotify(paletteIndex);
+                    census.PaletteChanged(updateMesh: true);
+                }
+                return;
+            }
+            ApplyPaletteDirectly(census, paletteIndex);
+        }
+
+        private static void ApplyPaletteDirectly(Census census, int paletteIndex)
+        {
+            LotUnit lot = GetCurrentLot(census);
+            if (census == null || lot?.data?.colors == null || lot.data.colors.Length <= 2 ||
+                ColorManager._?.wallColorSets == null || paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            ColorSet palette = ColorManager._.wallColorSets[paletteIndex];
+            if (palette?.colorSet == null || palette.colorSet.Length == 0) return;
+            int colorA = lot.data.colors[0].Item2;
+            int colorB = lot.data.colors[2].Item2;
+            if (colorA >= palette.colorSet.Length) colorA = UnityEngine.Random.Range(0, palette.colorSet.Length);
+            if (colorB >= palette.colorSet.Length) colorB = UnityEngine.Random.Range(0, palette.colorSet.Length);
+            lot.data.colors[0] = ((byte)paletteIndex, (byte)colorA);
+            lot.data.colors[2] = ((byte)paletteIndex, (byte)colorB);
+            if (census.paletteCaption != null && census.paletteCaption.childCount <= palette.colorSet.Length)
+                ColorManager.PaintPaletteRow(census.paletteCaption, palette);
+            if (census.palettePreview != null)
+            {
+                int count = Mathf.Min(census.palettePreview.Length, palette.colorSet.Length);
+                for (int i = 0; i < count; i++)
+                    if (census.palettePreview[i] != null)
+                        census.palettePreview[i].color = ColorManager.EstatatizeWallColor(palette.colorSet[i], lot.estate, isAbandoned: false);
+            }
+            census.ChangeMeshColor();
+        }
+
+        private static void ApplyPaletteToLotData(LotUnit lot, int paletteIndex)
+        {
+            if (lot?.data?.colors == null || lot.data.colors.Length <= 2 || ColorManager._?.wallColorSets == null ||
+                paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            ColorSet palette = ColorManager._.wallColorSets[paletteIndex];
+            if (palette?.colorSet == null || palette.colorSet.Length == 0) return;
+            int colorA = lot.data.colors[0].Item2;
+            int colorB = lot.data.colors[2].Item2;
+            if (colorA >= palette.colorSet.Length) colorA = UnityEngine.Random.Range(0, palette.colorSet.Length);
+            if (colorB >= palette.colorSet.Length) colorB = UnityEngine.Random.Range(0, palette.colorSet.Length);
+            lot.data.colors[0] = ((byte)paletteIndex, (byte)colorA);
+            lot.data.colors[2] = ((byte)paletteIndex, (byte)colorB);
         }
 
         public void RefreshConstructionUI(LotDesigner designer, LotUnit lot)
         {
             if (!constructionUIs.TryGetValue(designer, out ConstructionUi ui)) return;
+            if (designer.colorDropdown != null)
+                SyncConstructionPalette(designer, GetConstructionPalette(designer, designer.colorDropdown.value));
             lot = GetConstructionStyleSource(designer, lot);
             if (lot == null) return;
             BuildingSets family;
             try { family = Assets._.GetBuildingSets(lot); }
-            catch (Exception exception)
-            {
-                LogWarning("Could not find building family for construction style list: " + exception.Message);
-                return;
-            }
+            catch (Exception) { return; }
 
             int zoneType = ZoneType(designer.selectedRCI);
             if (ui.family != family)
@@ -572,33 +1011,49 @@ namespace KeepStyle
             }
             StyleChoice selectedChoice = ui.decodedChoice;
             int selectedStyle = selectedChoice == null ? -1 : ui.ids.IndexOf(selectedChoice.id);
-            string caption = selectedChoice != null && selectedChoice.entireGroup ? selectedChoice.group + " / All the Group" :
-                selectedStyle >= 0 ? ui.labels[selectedStyle] :
-                selectedChoice != null ? (selectedChoice.group ?? FindGroupForStyle(selectedChoice.id) ?? selectedChoice.id) + " / random" : "Default";
+            List<StyleOption> tooltipStyles = new List<StyleOption>();
+            if (selectedChoice != null && selectedChoice.entireGroup)
+            {
+                for (int i = 0; i < ui.ids.Count; i++)
+                    if (string.Equals(ui.groups[i], selectedChoice.group, StringComparison.Ordinal))
+                        tooltipStyles.Add(new StyleOption { id = ui.ids[i], label = ui.labels[i], group = ui.groups[i], family = family, index = i });
+            }
+            else if (selectedStyle >= 0)
+                tooltipStyles.Add(new StyleOption { id = ui.ids[selectedStyle], label = ui.labels[selectedStyle], group = ui.groups[selectedStyle], family = family, index = selectedStyle });
+            else if (selectedChoice != null)
+            {
+                StyleOption saved = FindStyleDisplay(selectedChoice.id);
+                if (saved != null) tooltipStyles.Add(saved);
+            }
+            string caption = selectedChoice != null && selectedChoice.entireGroup ? NormalStyleName(selectedChoice.group) :
+                selectedStyle >= 0 ? StyleItemLabel(ui.labels[selectedStyle]) :
+                selectedChoice != null ? StyleItemLabel(tooltipStyles.Count > 0 ? tooltipStyles[0].label : selectedChoice.id) : "Default";
             SetButtonText(ui.button, caption);
             if (ui.tooltip == null || ui.tooltipFamily != family || !string.Equals(ui.tooltipChoice, selectedStyleId, StringComparison.Ordinal))
             {
                 ui.tooltipFamily = family;
                 ui.tooltipChoice = selectedStyleId;
-                if (selectedChoice == null) ui.tooltip = "Default";
-                else if (selectedChoice.entireGroup) ui.tooltip = selectedChoice.group;
-                else if (selectedStyle >= 0)
-                    ui.tooltip = FormatStyleTooltip(ui.labels[selectedStyle], ui.groups[selectedStyle]);
-                else
-                {
-                    StyleOption savedStyle = FindStyleDisplay(selectedChoice.id);
-                    ui.tooltip = FormatStyleTooltip(savedStyle?.label ?? selectedChoice.id,
-                        selectedChoice.group ?? savedStyle?.group);
-                }
+                ui.tooltipStyles = tooltipStyles;
+                ui.tooltip = selectedChoice == null ? "Default" : selectedChoice.entireGroup
+                    ? NormalStyleName(selectedChoice.group)
+                    : tooltipStyles.Count == 0 ? NormalStyleName(selectedChoice.id)
+                    : FormatStyleTooltip(tooltipStyles[0].label, tooltipStyles[0].group);
             }
         }
 
         public void EnsureConstructionUI(LotDesigner designer)
         {
-            if (designer == null || constructionUIs.ContainsKey(designer) || SGModUIResources._ == null || designer.colorDropdown == null)
+            if (designer == null || SGModUIResources._ == null) return;
+            if (constructionUIs.ContainsKey(designer))
+            {
+                if (designer.colorDropdown != null)
+                    SyncConstructionPalette(designer, GetConstructionPalette(designer, designer.colorDropdown.value));
                 return;
-
-            RectTransform target = designer.colorDropdown.GetComponent<RectTransform>();
+            }
+            RectTransform target = designer.colorDropdown == null
+                ? designer.paletteCaption as RectTransform
+                : designer.colorDropdown.transform as RectTransform;
+            if (target == null) return;
             RectTransform parent = target.parent as RectTransform;
             if (parent != null && parent.name == "Keep Style Construction Layout")
                 parent = parent.parent as RectTransform;
@@ -614,12 +1069,22 @@ namespace KeepStyle
             constructionTooltip.tooltipID = -2;
             constructionTooltip.targetRect = ui.button.GetComponent<RectTransform>();
             constructionTooltip.detail = () => ui.tooltip ?? "Default";
+            styleTooltipOptions[constructionTooltip] = () => ui.tooltipStyles;
+            styleTooltipGroupSelection[constructionTooltip] = () => ui.decodedChoice != null && ui.decodedChoice.entireGroup;
+            styleTooltipPalettes[constructionTooltip] = () => new TooltipPaletteState
+            {
+                paletteIndex = designer.colorDropdown == null ? GetConstructionPalette(designer, 0) : designer.colorDropdown.value,
+                primaryColor = GetConstructionColors(designer).primary,
+                secondaryColor = GetConstructionColors(designer).secondary
+            };
             ui.colorDropdown = target;
             ui.colorPosition = TopLeftPosition(target);
             ui.colorAnchoredPosition = target.anchoredPosition;
             ui.colorCaption = designer.paletteCaption as RectTransform;
             if (ui.colorCaption != null) { ui.captionPosition = TopLeftPosition(ui.colorCaption); ui.captionAnchoredPosition = ui.colorCaption.anchoredPosition; }
             constructionUIs[designer] = ui;
+            if (designer.colorDropdown != null)
+                SyncConstructionPalette(designer, GetConstructionPalette(designer, designer.colorDropdown.value));
             UpdateConstructionLayout(designer, ui);
         }
 
@@ -662,7 +1127,6 @@ namespace KeepStyle
             if (style == null) return;
             RectTransform parent = style.parent as RectTransform;
             if (parent == null) return;
-
             if (!censusStyleButtons.ContainsKey(census))
             {
                 Button button = SGModUIResources._.CreateButton(parent, "Default", 0, 0, style.rect.width, style.rect.height, () => OpenCensusStylePicker(census));
@@ -671,6 +1135,21 @@ namespace KeepStyle
                 ToolTipTrigger lotTooltip = button.gameObject.AddComponent<ToolTipTrigger>();
                 lotTooltip.tooltipID = -2;
                 lotTooltip.targetRect = button.GetComponent<RectTransform>();
+                styleTooltipOptions[lotTooltip] = () => censusTooltipStyles.TryGetValue(census, out List<StyleOption> options) ? options : null;
+                styleTooltipGroupSelection[lotTooltip] = () =>
+                {
+                    LotUnit currentLot = GetCurrentLot(census);
+                    return currentLot != null && keepStyles.TryGetValue(currentLot.data.lotIndex, out string saved) && DecodeChoice(saved)?.entireGroup == true;
+                };
+                styleTooltipPalettes[lotTooltip] = () =>
+                {
+                    LotUnit currentLot = GetCurrentLot(census);
+                    if (currentLot == null) return null;
+                    int paletteIndex = census.colorPalette != null ? census.colorPalette.value :
+                        (lotPalettes.TryGetValue(currentLot.data.lotIndex, out int savedPalette) ? savedPalette : 0);
+                    ColorChoice colors = GetColorsFromLot(currentLot, paletteIndex);
+                    return new TooltipPaletteState { paletteIndex = paletteIndex, primaryColor = colors.primary, secondaryColor = colors.secondary };
+                };
                 lotTooltip.detail = () => censusStyleTooltips.TryGetValue(census, out string text) ? text : "Default";
                 PlaceAt(button.GetComponent<RectTransform>(), TopLeftPosition(style), style.rect.width, style.rect.height);
                 censusStyleButtons[census] = button;
@@ -693,6 +1172,42 @@ namespace KeepStyle
             {
                 created.name = "Keep Style Keep Toggle (placed)";
             }
+        }
+
+        private static void PreserveCensusPaletteColors(Census census)
+        {
+            LotUnit lot = GetCurrentLot(census);
+            if (census == null || lot?.data?.colors == null || lot.data.colors.Length <= 2 || census.colorPalette == null ||
+                ColorManager._?.wallColorSets == null) return;
+
+            int paletteIndex = census.colorPalette.value;
+            if (paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            ColorSet palette = ColorManager._.wallColorSets[paletteIndex];
+            if (palette == null || palette.colorSet == null || palette.colorSet.Length == 0) return;
+            if (lot.data.colors[0].Item1 == paletteIndex && lot.data.colors[2].Item1 == paletteIndex) return;
+
+            int colorA = lot.data.colors[0].Item2;
+            int colorB = lot.data.colors[2].Item2;
+            if (colorA >= palette.colorSet.Length) colorA = UnityEngine.Random.Range(0, palette.colorSet.Length);
+            if (colorB >= palette.colorSet.Length) colorB = UnityEngine.Random.Range(0, palette.colorSet.Length);
+
+            if (census.sliderColorA != null)
+                census.sliderColorA.SetValueWithoutNotify(colorA);
+            else
+                lot.data.colors[0] = ((byte)paletteIndex, (byte)colorA);
+            if (census.sliderColorB != null)
+                census.sliderColorB.SetValueWithoutNotify(colorB);
+            else
+                lot.data.colors[2] = ((byte)paletteIndex, (byte)colorB);
+        }
+
+        private static List<string> PaletteNames()
+        {
+            List<string> names = new List<string>();
+            if (ColorManager._?.wallColorSets == null) return names;
+            foreach (ColorSet set in ColorManager._.wallColorSets)
+                names.Add(set == null || string.IsNullOrEmpty(set.paletteName) ? "Color scheme" : set.paletteName);
+            return names;
         }
 
         private void EnsureCensusRightLayout(Census census)
@@ -720,12 +1235,12 @@ namespace KeepStyle
 
         private void UpdateConstructionLayout(LotDesigner designer, ConstructionUi ui)
         {
-            if (designer == null || ui == null || ui.layoutConfigured || ui.button == null || designer.colorDropdown == null) return;
-            RectTransform target = designer.colorDropdown.GetComponent<RectTransform>();
+            if (designer == null || ui == null || ui.layoutConfigured || ui.button == null || ui.colorDropdown == null) return;
+            RectTransform target = ui.colorDropdown;
             if (target == null || target.rect.width <= 0 || target.rect.height <= 0) return;
             float rowHeight = Mathf.Max(64, target.rect.height);
             target.anchoredPosition = ui.colorAnchoredPosition + Vector2.down * (rowHeight * 0.5f);
-            if (ui.colorCaption != null && !ui.colorCaption.IsChildOf(target))
+            if (ui.colorCaption != null && ui.colorCaption != target && !ui.colorCaption.IsChildOf(target))
                 ui.colorCaption.anchoredPosition = ui.captionAnchoredPosition + Vector2.down * (rowHeight * 0.5f);
             PlaceAt(ui.button.GetComponent<RectTransform>(), new Vector2(ui.colorPosition.x, ui.colorPosition.y - 8 - rowHeight * 0.5f), target.rect.width, rowHeight);
             ui.layoutConfigured = true;
@@ -769,11 +1284,24 @@ namespace KeepStyle
                 });
             }
 
+            int livePalette = designer.colorDropdown == null ? 0 : designer.colorDropdown.value;
+            int selectedPalette = designer.colorDropdown == null ? GetConstructionPalette(designer, livePalette) : livePalette;
+            ColorChoice selectedColors = GetConstructionColors(designer);
+            SetConstructionPalette(designer, selectedPalette);
+            SyncConstructionPalette(designer, selectedPalette);
             OpenStylePicker("Building style", options, option =>
             {
+                SetConstructionPalette(designer, selectedPalette);
+                SyncConstructionPalette(designer, selectedPalette);
                 SetConstructionStyle(designer.selectedRCI, option.id == null && !option.entireGroup ? null : EncodeChoice(option.id, option.group, option.entireGroup));
                 RefreshConstructionUI(designer, null);
-            }, DecodeChoice(GetConstructionStyle(designer.selectedRCI)));
+            }, DecodeChoice(GetConstructionStyle(designer.selectedRCI)), selectedPalette, palette =>
+            {
+                selectedPalette = palette;
+                SetConstructionPalette(designer, palette);
+                SyncConstructionPalette(designer, palette);
+            }, primaryColor: selectedColors.primary, secondaryColor: selectedColors.secondary,
+                colorsChanged: (primary, secondary, apply) => SetConstructionColors(designer, primary, secondary));
         }
 
         private void OpenCensusStylePicker(Census census)
@@ -793,6 +1321,14 @@ namespace KeepStyle
             string currentChoice = keepStyles.TryGetValue(lot.data.lotIndex, out string storedChoice)
                 ? storedChoice
                 : (TryGetCurrentStyleId(lot, out string currentStyleId) ? ChoiceForStyle(lot, currentStyleId) : null);
+            int currentPalette = census.colorPalette != null ? census.colorPalette.value :
+                (lot.data.colors != null && lot.data.colors.Length > 0 ? lot.data.colors[0].Item1 : 0);
+            int selectedPalette = census.colorPalette != null ? currentPalette :
+                (lotPalettes.TryGetValue(lot.data.lotIndex, out int savedPalette) ? savedPalette : currentPalette);
+            SetLotPalette(lot, selectedPalette);
+            SyncCensusPalette(census, selectedPalette);
+            ColorChoice displayedColors = GetColorsFromLot(lot, selectedPalette);
+            StyleChoice openingChoice = DecodeChoice(currentChoice);
             OpenStylePicker("Lot style", options, option =>
             {
                 StyleOption selected = option;
@@ -802,6 +1338,17 @@ namespace KeepStyle
                     foreach (StyleOption candidate in options)
                         if (candidate.group == option.group && candidate.index >= 0) groupStyles.Add(candidate);
                     if (groupStyles.Count == 0) return;
+                    if (TryGetCurrentStyleId(lot, out string currentStyleId))
+                    {
+                        StyleOption currentInGroup = groupStyles.Find(candidate => candidate.id == currentStyleId);
+                        if (currentInGroup != null)
+                        {
+                            keepStyles[lot.data.lotIndex] = EncodeChoice(currentInGroup.id, option.group, true);
+                            SetLotPalette(lot, selectedPalette);
+                            RefreshCensusUI(census);
+                            return;
+                        }
+                    }
                     selected = groupStyles[UnityEngine.Random.Range(0, groupStyles.Count)];
                 }
 
@@ -818,8 +1365,36 @@ namespace KeepStyle
                 World._.StartCoroutine(census.RebuildBuildingMesh(lot));
                 if (option.entireGroup || keepStyles.ContainsKey(lot.data.lotIndex))
                     keepStyles[lot.data.lotIndex] = EncodeChoice(selectedId, selected.group, option.entireGroup);
+                SetLotPalette(lot, selectedPalette);
                 RefreshCensusUI(census);
-            }, DecodeChoice(currentChoice));
+            }, DecodeChoice(currentChoice), selectedPalette, palette =>
+            {
+                selectedPalette = palette;
+                SetLotPalette(lot, palette);
+                SyncCensusPalette(census, palette);
+            }, primaryColor: displayedColors.primary, secondaryColor: displayedColors.secondary,
+                colorsChanged: (primary, secondary, apply) =>
+                {
+                    SetLotColors(lot, primary, secondary);
+                    if (apply) ApplyCensusColorChoice(census, selectedPalette, primary, secondary);
+                }, showRandom: true, randomGroup: () =>
+                {
+                    if (openingChoice == null || !openingChoice.entireGroup) return;
+                    List<StyleOption> groupStyles = new List<StyleOption>();
+                    foreach (StyleOption candidate in options)
+                        if (candidate.group == openingChoice.group && candidate.index >= 0) groupStyles.Add(candidate);
+                    if (groupStyles.Count == 0 || lot.data.set == null || lot.data.set.Length == 0) return;
+                    StyleOption randomStyle = groupStyles[UnityEngine.Random.Range(0, groupStyles.Count)];
+                    string key = StyleDisplayKey(randomStyle.group, randomStyle.label);
+                    if (!idsByDisplayKey.TryGetValue(key, out string id) || !indexesByDisplayKey.TryGetValue(key, out int index)) return;
+                    BuildingSets family = Assets._.GetBuildingSets(lot);
+                    if (index < 0 || index >= family.lod0Sets.Length || SGModBuilding.GetID(family, index) != id) return;
+                    lot.data.set[0] = (byte)index;
+                    lot.data.buildingSetID = id;
+                    keepStyles[lot.data.lotIndex] = EncodeChoice(id, openingChoice.group, true);
+                    World._.StartCoroutine(census.RebuildBuildingMesh(lot));
+                    RefreshCensusUI(census);
+                });
         }
 
         private static string StyleDisplayKey(string group, string styleName)
@@ -827,7 +1402,9 @@ namespace KeepStyle
             return (group ?? string.Empty) + "\u001f" + (styleName ?? string.Empty);
         }
 
-        private void OpenStylePicker(string title, List<StyleOption> options, Action<StyleOption> select, StyleChoice selectedChoice = null)
+        private void OpenStylePicker(string title, List<StyleOption> options, Action<StyleOption> select, StyleChoice selectedChoice = null,
+            int paletteIndex = 0, Action<int> paletteChanged = null, int primaryColor = -1, int secondaryColor = -1,
+            Action<int, int, bool> colorsChanged = null, bool showRandom = false, Action randomGroup = null)
         {
             CloseStylePicker();
 
@@ -835,19 +1412,28 @@ namespace KeepStyle
             {
                 options = options,
                 select = select,
-                selectedChoice = selectedChoice
+                selectedChoice = selectedChoice,
+                paletteIndex = paletteIndex,
+                paletteChanged = paletteChanged,
+                primaryColor = primaryColor,
+                secondaryColor = secondaryColor,
+                colorsChanged = colorsChanged,
+                showRandom = showRandom,
+                randomGroup = randomGroup
             };
             RectTransform screen = SGModUIResources._.parent;
             float windowWidth = screen == null || screen.rect.width < 1200 ? 1800 : Mathf.Min(1800, screen.rect.width - 96);
             float windowHeight = screen == null || screen.rect.height < 1200 ? 2160 : screen.rect.height;
             RectTransform content;
-            RectTransform window = SGModUIResources._.CreateWindow(title, windowWidth, windowHeight, out content, () =>
+            RectTransform window = null;
+            window = SGModUIResources._.CreateWindow(title, windowWidth, windowHeight, out content, () =>
             {
+                if (window != null) CaptureStylePickerPosition(window);
                 if (ReferenceEquals(stylePicker, picker)) stylePicker = null;
             });
             picker.window = window.gameObject;
-            SGModUIResources._.CreateScrollList(content, 0, 80, windowWidth - 96, windowHeight - 248, out picker.rows);
             picker.availableWidth = windowWidth - 96;
+            if (hasStylePickerPosition) window.anchoredPosition = stylePickerPosition;
             stylePicker = picker;
             bool addedGroupDefaults = false;
             foreach (StyleOption option in options)
@@ -861,6 +1447,19 @@ namespace KeepStyle
                     addedGroupDefaults = true;
                 }
                 picker.collapsed[option.group] = collapsed;
+            }
+            StyleOption selectedOption = selectedChoice == null || string.IsNullOrEmpty(selectedChoice.id)
+                ? null : options.Find(option => option.id == selectedChoice.id);
+            string selectedGroupForOpen = selectedChoice == null ? null : selectedChoice.group ?? selectedOption?.group;
+            if (!string.IsNullOrEmpty(selectedGroupForOpen))
+            {
+                string selectedGroup = NormalizeStyleGroup(selectedGroupForOpen);
+                if (picker.collapsed.ContainsKey(selectedGroup) && picker.collapsed[selectedGroup])
+                {
+                    picker.collapsed[selectedGroup] = false;
+                    collapsedStyleGroups[selectedGroup] = false;
+                    addedGroupDefaults = true;
+                }
             }
             if (addedGroupDefaults) SaveCollapsedStyleGroupsToFile();
             bool hasDefault = options.Exists(option => option.id == null && !option.entireGroup);
@@ -878,7 +1477,448 @@ namespace KeepStyle
             Button expandAll = SGModUIResources._.CreateButton(content, "Expand all", toolbarOffset + 320, 0, 300, 64, () => SetAllStyleGroups(picker, false));
             collapseAll.name = "Keep Style Collapse All";
             expandAll.name = "Keep Style Expand All";
+            if (showRandom)
+            {
+                picker.randomButton = SGModUIResources._.CreateButton(content, "Random", toolbarOffset + 640, 0, 220, 64, () => picker.randomGroup?.Invoke());
+                picker.randomButton.name = "Keep Style Random Group Style";
+                picker.randomButton.interactable = selectedChoice != null && selectedChoice.entireGroup;
+            }
+            CreateStylePickerPalette(picker, content);
+            picker.scroll = SGModUIResources._.CreateScrollList(content, 0, 246, windowWidth - 96, windowHeight - 414, out picker.rows);
             RebuildStylePicker(picker);
+        }
+
+        private void CaptureStylePickerPosition(RectTransform window)
+        {
+            if (window == null) return;
+            stylePickerPosition = window.anchoredPosition;
+            hasStylePickerPosition = true;
+            SaveCollapsedStyleGroupsToFile();
+        }
+
+        private void CreateStylePickerPalette(StylePicker picker, RectTransform content)
+        {
+            List<string> names = PaletteNames();
+            if (picker == null || content == null || names.Count == 0) return;
+            picker.paletteIndex = Mathf.Clamp(picker.paletteIndex, 0, names.Count - 1);
+            float comboWidth = Mathf.Min(827, Mathf.Max(320, picker.availableWidth - 280));
+            picker.paletteDropdown = SGModUIResources._.CreateDropdown(content, names, picker.paletteIndex, 0, 120,
+                comboWidth, selected =>
+                {
+                    picker.paletteIndex = selected;
+                    ColorSet selectedSet = ColorManager._.wallColorSets[selected];
+                    if (selectedSet?.colorSet == null || picker.primaryColor >= selectedSet.colorSet.Length) picker.primaryColor = -1;
+                    if (selectedSet?.colorSet == null || picker.secondaryColor >= selectedSet.colorSet.Length) picker.secondaryColor = -1;
+                    PaintStylePickerPalette(picker);
+                    picker.paletteChanged?.Invoke(selected);
+                    UpdatePaletteColorSliders(picker);
+                    picker.colorsChanged?.Invoke(picker.primaryColor, picker.secondaryColor, true);
+                });
+            picker.paletteDropdown.name = "Keep Style Palette Selector";
+            RectTransform dropdownRect = picker.paletteDropdown.transform as RectTransform;
+            if (dropdownRect != null)
+            {
+                Vector2 size = dropdownRect.sizeDelta;
+                size.y = 64;
+                dropdownRect.sizeDelta = size;
+            }
+            if (picker.paletteDropdown.template != null)
+            {
+                Vector2 templateSize = picker.paletteDropdown.template.sizeDelta;
+                templateSize.y = 512;
+                picker.paletteDropdown.template.sizeDelta = templateSize;
+                Vector2 anchorMax = picker.paletteDropdown.template.anchorMax;
+                anchorMax.x = 1f;
+                picker.paletteDropdown.template.anchorMax = anchorMax;
+            }
+
+            picker.paletteCaption = CreatePalettePanel(picker.paletteDropdown.transform, "Keep Style Palette Caption");
+            if (picker.paletteDropdown.captionText != null)
+                ComposePalettePanel(picker.paletteCaption, picker.paletteIndex, picker.paletteDropdown.captionText);
+            picker.primaryTrack = CreatePaletteColorSlider(picker, content, true, comboWidth, 101);
+            picker.secondaryTrack = CreatePaletteColorSlider(picker, content, false, comboWidth, 203);
+            UpdatePaletteColorSliders(picker);
+            float controlsX = comboWidth + 16;
+            Button dice = SGModUIResources._.CreateButton(content, "", controlsX, 120, 76, 64, () =>
+            {
+                if (ColorManager._?.wallColorSets == null || picker.paletteIndex < 0 || picker.paletteIndex >= ColorManager._.wallColorSets.Length) return;
+                ColorSet currentPalette = ColorManager._.wallColorSets[picker.paletteIndex];
+                int count = currentPalette?.colorSet?.Length ?? 0;
+                if (count <= 0) return;
+                SetPickerColors(picker, UnityEngine.Random.Range(0, count), UnityEngine.Random.Range(0, count), true);
+            });
+            dice.name = "Keep Style Random Building Colors";
+            SetFixedControlSize(dice, 76, 64);
+            DrawDiceIcon(dice.transform);
+            Button clear = SGModUIResources._.CreateButton(content, "Clear", controlsX + 92, 120, 150, 64,
+                () => SetPickerColors(picker, -1, -1, false));
+            clear.name = "Keep Style Clear Building Colors";
+            SetFixedControlSize(clear, 150, 64);
+            PaintStylePickerPalette(picker);
+        }
+
+        private RectTransform CreatePaletteColorSlider(StylePicker picker, RectTransform parent, bool primary, float width, float y)
+        {
+            GameObject trackObject = new GameObject(primary ? "Keep Style Primary Color Slider" : "Keep Style Secondary Color Slider",
+                typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(EventTrigger));
+            trackObject.transform.SetParent(parent, false);
+            RectTransform track = trackObject.GetComponent<RectTransform>();
+            track.anchorMin = track.anchorMax = new Vector2(0, 1);
+            track.pivot = new Vector2(0, 1);
+            track.sizeDelta = new Vector2(width, 24);
+            track.anchoredPosition = new Vector2(0, -(y - 12));
+            Image hitArea = trackObject.GetComponent<Image>();
+            hitArea.color = Color.clear;
+            hitArea.raycastTarget = true;
+            AddPaletteSliderEvents(trackObject, picker, primary);
+
+            GameObject handleObject = new GameObject("Golden Color Arrow", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+            handleObject.transform.SetParent(track, false);
+            RectTransform handle = handleObject.GetComponent<RectTransform>();
+            handle.anchorMin = new Vector2(0, .5f);
+            handle.anchorMax = new Vector2(0, .5f);
+            handle.pivot = new Vector2(.5f, .5f);
+            handle.sizeDelta = new Vector2(72, 72);
+            Image arrow = handleObject.GetComponent<Image>();
+            arrow.sprite = GetGroupArrow(false);
+            arrow.color = new Color(1f, .72f, .28f, 1f);
+            arrow.preserveAspect = true;
+            arrow.raycastTarget = true;
+            if (!primary) handle.localEulerAngles = new Vector3(0, 0, 180);
+            AddPaletteSliderEvents(handleObject, picker, primary);
+            if (primary) picker.primaryHandle = handle;
+            else picker.secondaryHandle = handle;
+            return track;
+        }
+
+        private void AddPaletteSliderEvents(GameObject target, StylePicker picker, bool primary)
+        {
+            EventTrigger trigger = target.GetComponent<EventTrigger>();
+            if (trigger == null) trigger = target.AddComponent<EventTrigger>();
+            trigger.triggers = new List<EventTrigger.Entry>();
+            EventTrigger.Entry down = new EventTrigger.Entry { eventID = EventTriggerType.PointerDown };
+            down.callback.AddListener(data => MovePaletteColorSlider(picker, primary, data as PointerEventData));
+            trigger.triggers.Add(down);
+            EventTrigger.Entry drag = new EventTrigger.Entry { eventID = EventTriggerType.Drag };
+            drag.callback.AddListener(data => MovePaletteColorSlider(picker, primary, data as PointerEventData));
+            trigger.triggers.Add(drag);
+        }
+
+        private void MovePaletteColorSlider(StylePicker picker, bool primary, PointerEventData eventData)
+        {
+            RectTransform track = picker == null ? null : (primary ? picker.primaryTrack : picker.secondaryTrack);
+            if (picker == null || eventData == null || track == null || ColorManager._?.wallColorSets == null ||
+                picker.paletteIndex < 0 || picker.paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(track, eventData.position, eventData.pressEventCamera, out Vector2 local)) return;
+            ColorSet palette = ColorManager._.wallColorSets[picker.paletteIndex];
+            if (palette?.colorSet == null || palette.colorSet.Length == 0) return;
+            float pointerX = local.x - track.rect.xMin;
+            float defaultX = 28 + palette.colorSet.Length * 43f + 30;
+            int nearest = -1;
+            float distance = Mathf.Abs(pointerX - defaultX);
+            for (int i = 0; i < palette.colorSet.Length; i++)
+            {
+                float x = 28 + i * 43f + 19;
+                float candidateDistance = Mathf.Abs(pointerX - x);
+                if (candidateDistance < distance)
+                {
+                    distance = candidateDistance;
+                    nearest = i;
+                }
+            }
+            if (primary) picker.primaryColor = nearest;
+            else picker.secondaryColor = nearest;
+            UpdatePaletteColorSliders(picker);
+            picker.colorsChanged?.Invoke(picker.primaryColor, picker.secondaryColor, true);
+        }
+
+        private static void UpdatePaletteColorSliders(StylePicker picker)
+        {
+            if (picker?.paletteCaption == null || ColorManager._?.wallColorSets == null ||
+                picker.paletteIndex < 0 || picker.paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            ColorSet palette = ColorManager._.wallColorSets[picker.paletteIndex];
+            if (palette?.colorSet == null) return;
+            float defaultX = 28 + palette.colorSet.Length * 43f + 30;
+            UpdatePaletteSlider(picker.primaryTrack, picker.primaryHandle, picker.primaryColor, palette.colorSet.Length, defaultX);
+            UpdatePaletteSlider(picker.secondaryTrack, picker.secondaryHandle, picker.secondaryColor, palette.colorSet.Length, defaultX);
+        }
+
+        private static void UpdatePaletteSlider(RectTransform track, RectTransform handle, int selected, int count, float defaultX)
+        {
+            if (track == null || handle == null) return;
+            Vector2 trackSize = track.sizeDelta;
+            trackSize.x = Mathf.Max(trackSize.x, defaultX + 40);
+            trackSize.y = 24;
+            track.sizeDelta = trackSize;
+            float x = selected < 0 || selected >= count ? defaultX : 28 + selected * 43f + 19;
+            handle.anchoredPosition = new Vector2(x, 0);
+        }
+
+        private static void SetFixedControlSize(Button button, float width, float height)
+        {
+            if (button == null) return;
+            RectTransform rect = button.transform as RectTransform;
+            if (rect != null)
+            {
+                Vector2 size = rect.sizeDelta;
+                size.x = width;
+                size.y = height;
+                rect.sizeDelta = size;
+            }
+            LayoutElement layout = button.GetComponent<LayoutElement>();
+            if (layout == null) layout = button.gameObject.AddComponent<LayoutElement>();
+            layout.minHeight = layout.preferredHeight = height;
+            layout.minWidth = layout.preferredWidth = width;
+        }
+
+        private void SetPickerColors(StylePicker picker, int primary, int secondary, bool applyBuilding)
+        {
+            if (picker == null) return;
+            picker.primaryColor = primary;
+            picker.secondaryColor = secondary;
+            UpdatePaletteColorSliders(picker);
+            picker.colorsChanged?.Invoke(primary, secondary, applyBuilding);
+        }
+
+        private static void DrawDiceIcon(Transform parent)
+        {
+            GameObject die = new GameObject("Multicolor Dice", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+            die.transform.SetParent(parent, false);
+            RectTransform rect = die.GetComponent<RectTransform>();
+            rect.anchorMin = new Vector2(.5f, .5f);
+            rect.anchorMax = new Vector2(.5f, .5f);
+            rect.sizeDelta = new Vector2(42, 42);
+            Image background = die.GetComponent<Image>();
+            background.sprite = GetPaletteDiceSprite();
+            background.color = Color.white;
+            background.raycastTarget = false;
+        }
+
+        private static Sprite paletteDiceSprite;
+
+        private static Sprite GetPaletteDiceSprite()
+        {
+            if (paletteDiceSprite != null) return paletteDiceSprite;
+            const int size = 64;
+            Texture2D texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            Color clear = Color.clear;
+            Color outline = new Color(.08f, .12f, .14f, 1f);
+            Color top = new Color(1f, .72f, .28f, 1f);
+            Color left = new Color(.2f, .72f, .62f, 1f);
+            Color right = new Color(.28f, .52f, .8f, 1f);
+            Vector2[] topFace = { new Vector2(32, 58), new Vector2(59, 43), new Vector2(32, 28), new Vector2(5, 43) };
+            Vector2[] leftFace = { new Vector2(5, 43), new Vector2(32, 28), new Vector2(32, 5), new Vector2(5, 20) };
+            Vector2[] rightFace = { new Vector2(32, 28), new Vector2(59, 43), new Vector2(59, 20), new Vector2(32, 5) };
+            for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++)
+            {
+                Vector2 point = new Vector2(x + .5f, y + .5f);
+                Color color = InPolygon(point, topFace) ? top : InPolygon(point, leftFace) ? left : InPolygon(point, rightFace) ? right : clear;
+                if (color.a > 0 && (x < 7 || x > 56 || y < 7 || y > 56 || x == 31 || x == 32)) color = outline;
+                texture.SetPixel(x, y, color);
+            }
+            texture.Apply();
+            paletteDiceSprite = Sprite.Create(texture, new Rect(0, 0, size, size), new Vector2(.5f, .5f), 100f);
+            paletteDiceSprite.hideFlags = HideFlags.HideAndDontSave;
+            return paletteDiceSprite;
+        }
+
+        private static bool InPolygon(Vector2 point, Vector2[] vertices)
+        {
+            bool inside = false;
+            for (int i = 0, j = vertices.Length - 1; i < vertices.Length; j = i++)
+            {
+                Vector2 a = vertices[i];
+                Vector2 b = vertices[j];
+                if ((a.y > point.y) != (b.y > point.y) &&
+                    point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x)
+                    inside = !inside;
+            }
+            return inside;
+        }
+
+        private static Transform CreatePalettePanel(Transform parent, string name)
+        {
+            GameObject panelObject = new GameObject(name, typeof(RectTransform), typeof(LayoutElement));
+            panelObject.transform.SetParent(parent, false);
+            RectTransform panelRect = panelObject.GetComponent<RectTransform>();
+            panelRect.anchorMin = Vector2.zero;
+            panelRect.anchorMax = Vector2.one;
+            panelRect.offsetMin = Vector2.zero;
+            panelRect.offsetMax = Vector2.zero;
+            panelObject.GetComponent<LayoutElement>().ignoreLayout = true;
+            return panelObject.transform;
+        }
+
+        private static Sprite paletteSwatchSprite;
+
+        private static Sprite GetPaletteSwatchSprite()
+        {
+            if (paletteSwatchSprite != null) return paletteSwatchSprite;
+            const int resolution = 32;
+            Texture2D texture = new Texture2D(resolution, resolution, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            for (int y = 0; y < resolution; y++)
+            for (int x = 0; x < resolution; x++)
+            {
+                float dx = x + .5f - resolution * .5f;
+                float dy = y + .5f - resolution * .5f;
+                float distance = Mathf.Sqrt(dx * dx + dy * dy);
+                texture.SetPixel(x, y, distance <= 14 ? Color.white : Color.clear);
+            }
+            texture.Apply();
+            paletteSwatchSprite = Sprite.Create(texture, new Rect(0, 0, resolution, resolution), new Vector2(.5f, .5f), 100f);
+            paletteSwatchSprite.hideFlags = HideFlags.HideAndDontSave;
+            return paletteSwatchSprite;
+        }
+
+        private static void PaintStylePickerPalette(StylePicker picker)
+        {
+            if (picker?.paletteCaption == null || ColorManager._?.wallColorSets == null ||
+                picker.paletteIndex < 0 || picker.paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            ComposePalettePanel(picker.paletteCaption, picker.paletteIndex, picker.paletteDropdown.captionText);
+            picker.primaryTrack?.SetAsLastSibling();
+            picker.secondaryTrack?.SetAsLastSibling();
+        }
+
+        private static void ComposePalettePanel(Transform panel, int paletteIndex, TMP_Text label)
+        {
+            if (panel == null || label == null || ColorManager._?.wallColorSets == null ||
+                paletteIndex < 0 || paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            ColorSet palette = ColorManager._.wallColorSets[paletteIndex];
+            if (palette?.colorSet == null) return;
+
+            Transform swatches = panel.Find("Swatches");
+            if (swatches == null)
+            {
+                GameObject rowObject = new GameObject("Swatches", typeof(RectTransform));
+                rowObject.transform.SetParent(panel, false);
+                swatches = rowObject.transform;
+            }
+            RectTransform rowRect = swatches as RectTransform;
+            rowRect.anchorMin = new Vector2(0, .5f);
+            rowRect.anchorMax = new Vector2(0, .5f);
+            rowRect.pivot = new Vector2(0, .5f);
+            const float dotSize = 38;
+            const float spacing = 5;
+            rowRect.anchoredPosition = new Vector2(28, 0);
+            rowRect.sizeDelta = new Vector2(palette.colorSet.Length * dotSize + Mathf.Max(0, palette.colorSet.Length - 1) * spacing, dotSize);
+
+            while (swatches.childCount < palette.colorSet.Length)
+            {
+                GameObject dotObject = new GameObject("Palette Swatch", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+                dotObject.transform.SetParent(swatches, false);
+            }
+            for (int i = 0; i < swatches.childCount; i++)
+            {
+                Transform dot = swatches.GetChild(i);
+                bool shown = i < palette.colorSet.Length;
+                if (dot.gameObject.activeSelf != shown) dot.gameObject.SetActive(shown);
+                if (!shown) continue;
+                RectTransform dotRect = dot as RectTransform;
+                dotRect.anchorMin = new Vector2(0, .5f);
+                dotRect.anchorMax = new Vector2(0, .5f);
+                dotRect.pivot = new Vector2(0, .5f);
+                dotRect.anchoredPosition = new Vector2(i * (dotSize + spacing), 0);
+                dotRect.sizeDelta = new Vector2(dotSize, dotSize);
+                Image image = dot.GetComponent<Image>();
+                image.sprite = GetPaletteSwatchSprite();
+                image.preserveAspect = true;
+                image.raycastTarget = false;
+                image.color = palette.colorSet[i];
+            }
+
+            label.transform.SetParent(panel, false);
+            RectTransform labelRect = label.rectTransform;
+            labelRect.anchorMin = Vector2.zero;
+            labelRect.anchorMax = Vector2.one;
+            labelRect.offsetMin = new Vector2(rowRect.anchoredPosition.x + rowRect.sizeDelta.x + 20, 4);
+            labelRect.offsetMax = new Vector2(-24, -4);
+            label.alignment = TextAlignmentOptions.MidlineLeft;
+            label.enableWordWrapping = false;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            label.raycastTarget = false;
+        }
+
+        private void PaintStylePickerPalettePopup(TMP_Dropdown dropdown)
+        {
+            StylePicker picker = stylePicker;
+            if (picker == null || dropdown == null || dropdown != picker.paletteDropdown || DropdownPopupField == null)
+                return;
+            GameObject popup = DropdownPopupField.GetValue(dropdown) as GameObject;
+            ScrollRect scroll = popup != null ? popup.GetComponentInChildren<ScrollRect>(true) : null;
+            Transform content = scroll != null ? scroll.content : null;
+            if (content == null || ColorManager._?.wallColorSets == null) return;
+
+            int paletteIndex = 0;
+            for (int childIndex = 0; childIndex < content.childCount && paletteIndex < ColorManager._.wallColorSets.Length; childIndex++)
+            {
+                Transform item = content.GetChild(childIndex);
+                if (!item.gameObject.activeSelf || item.GetComponentInChildren<Toggle>(true) == null) continue;
+                int index = paletteIndex++;
+                TMP_Text label = item.GetComponentInChildren<TMP_Text>(true);
+                RectTransform itemRect = item as RectTransform;
+                if (itemRect != null)
+                {
+                    Vector2 itemSize = itemRect.sizeDelta;
+                    itemSize.y = 64;
+                    itemRect.sizeDelta = itemSize;
+                }
+                LayoutElement itemLayout = item.GetComponent<LayoutElement>();
+                if (itemLayout == null) itemLayout = item.gameObject.AddComponent<LayoutElement>();
+                itemLayout.minHeight = 64;
+                itemLayout.preferredHeight = 64;
+                Transform panel = item.Find("Keep Style Palette Item Panel");
+                if (panel == null) panel = CreatePalettePanel(item, "Keep Style Palette Item Panel");
+                ComposePalettePanel(panel, index, label);
+            }
+        }
+
+        private void PrepareStylePickerPalettePopup(TMP_Dropdown dropdown)
+        {
+            if (stylePicker == null || dropdown == null || dropdown != stylePicker.paletteDropdown || dropdown.template == null)
+                return;
+            Canvas canvas = dropdown.GetComponentInParent<Canvas>()?.rootCanvas;
+            RectTransform canvasRect = canvas != null ? canvas.transform as RectTransform : null;
+            RectTransform dropdownRect = dropdown.transform as RectTransform;
+            float availableHeight = canvasRect != null ? canvasRect.rect.height - 96 : Screen.height * .8f;
+            if (canvasRect != null && dropdownRect != null)
+            {
+                Vector3[] corners = new Vector3[4];
+                dropdownRect.GetWorldCorners(corners);
+                float bottom = float.MaxValue;
+                float top = float.MinValue;
+                for (int i = 0; i < corners.Length; i++)
+                {
+                    float y = canvasRect.InverseTransformPoint(corners[i]).y;
+                    bottom = Mathf.Min(bottom, y);
+                    top = Mathf.Max(top, y);
+                }
+                float below = bottom - canvasRect.rect.yMin - 32;
+                float above = canvasRect.rect.yMax - top - 32;
+                availableHeight = Mathf.Max(above, below);
+            }
+            int optionCount = dropdown.options != null ? dropdown.options.Count : 0;
+            float desiredHeight = Mathf.Max(64, optionCount * 64f + 8);
+            TMP_Text templateText = dropdown.itemText;
+            Transform templateItem = templateText != null ? templateText.transform : null;
+            while (templateItem != null && templateItem.GetComponentInChildren<Toggle>(true) == null && templateItem != dropdown.template)
+                templateItem = templateItem.parent;
+            RectTransform templateItemRect = templateItem as RectTransform;
+            if (templateItemRect != null)
+            {
+                Vector2 itemSize = templateItemRect.sizeDelta;
+                itemSize.y = 64;
+                templateItemRect.sizeDelta = itemSize;
+                LayoutElement itemLayout = templateItem.GetComponent<LayoutElement>();
+                if (itemLayout == null) itemLayout = templateItem.gameObject.AddComponent<LayoutElement>();
+                itemLayout.minHeight = 64;
+                itemLayout.preferredHeight = 64;
+            }
+            Vector2 templateSize = dropdown.template.sizeDelta;
+            templateSize.y = Mathf.Min(desiredHeight, Mathf.Max(64, availableHeight));
+            dropdown.template.sizeDelta = templateSize;
         }
 
         private void SetAllStyleGroups(StylePicker picker, bool collapsed)
@@ -908,6 +1948,7 @@ namespace KeepStyle
             }
 
             RectTransform selectedGroupRow = null;
+            RectTransform selectedStyleRow = null;
             foreach (string group in groupOrder)
             {
                 bool collapsed = picker.collapsed.TryGetValue(group, out bool isCollapsed) && isCollapsed;
@@ -958,7 +1999,7 @@ namespace KeepStyle
 
                 if (collapsed) continue;
                 List<StyleOption> groupStyles = picker.options.FindAll(option => option.group == group);
-                const float tileSize = 280f;
+                const float tileSize = 320f;
                 const float previewSize = 256f;
                 const float tileGap = 12f;
                 int columns = Mathf.Max(1, Mathf.FloorToInt((picker.availableWidth - 16f + tileGap) / (tileSize + tileGap)));
@@ -983,19 +2024,14 @@ namespace KeepStyle
                             styleButton.targetGraphic = null;
                         }
                         TMP_Text styleText = styleButton.GetComponentInChildren<TMP_Text>(true);
-                        if (styleText != null) styleText.text = selected.id == null ? "Default" : string.Empty;
+                        if (styleText != null) styleText.text = string.Empty;
                         bool isSelected = IsSelectedStyle(picker.selectedChoice, selected);
-
-                        ToolTipTrigger tooltip = styleButton.gameObject.AddComponent<ToolTipTrigger>();
-                        tooltip.tooltipID = -2;
-                        tooltip.targetRect = styleButton.GetComponent<RectTransform>();
-                        tooltip.detail = () => string.IsNullOrEmpty(selected.group)
-                            ? selected.label
-                            : selected.label + "\nGroup: " + selected.group;
+                        if (isSelected && !string.IsNullOrEmpty(selected.id)) selectedStyleRow = iconRow;
 
                         if (!string.IsNullOrEmpty(selected.id))
                         {
-                            Image maskImage = SGModUIResources._.CreateImage(iconRow, GetRoundedPreviewMask(), x + 12f, 12f, previewSize, previewSize);
+                            float previewX = x + (tileSize - previewSize) * .5f;
+                            Image maskImage = SGModUIResources._.CreateImage(iconRow, GetRoundedPreviewMask(), previewX, 8f, previewSize, previewSize);
                             maskImage.name = "Keep Style Rounded Preview Mask " + selected.label;
                             Mask mask = maskImage.gameObject.AddComponent<Mask>();
                             mask.showMaskGraphic = false;
@@ -1015,15 +2051,47 @@ namespace KeepStyle
                                 preview.color = Color.white;
                                 preview.preserveAspect = true;
                             });
-                            if (isSelected) AddPickerOutline(iconRow, x + 8f, 8f, tileSize - 16f, tileSize - 16f);
+                            if (isSelected) AddPickerOutline(iconRow, previewX - 8f, 0f, previewSize + 16f, previewSize + 16f);
                         }
                         else if (isSelected) AddPickerOutline(iconRow, x + 8f, 8f, tileSize - 16f, tileSize - 16f);
+
+                        GameObject captionObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, iconRow, false);
+                        captionObject.name = "Keep Style Preview Caption " + selected.label;
+                        TMP_Text caption = captionObject.GetComponent<TMP_Text>();
+                        caption.enabled = true;
+                        caption.text = selected.id == null ? "Default" : StyleItemLabel(selected.label);
+                        caption.color = ColorManager._.lightWhiteSG;
+                        caption.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
+                        caption.fontSize = 20;
+                        caption.enableAutoSizing = false;
+                        caption.enableWordWrapping = true;
+                        caption.overflowMode = TextOverflowModes.Ellipsis;
+                        caption.alignment = TextAlignmentOptions.Center;
+                        caption.raycastTarget = false;
+                        SGModUIResources.Place(caption, x + 8f, 272f, tileSize - 16f, 48f);
+                        LayoutElement captionLayout = caption.GetComponent<LayoutElement>();
+                        if (captionLayout != null) captionLayout.ignoreLayout = true;
                     }
                 }
             }
             Canvas.ForceUpdateCanvases();
             LayoutRebuilder.ForceRebuildLayoutImmediate(picker.rows);
             if (selectedGroupRow != null) AddPanelOutline(selectedGroupRow);
+            if (selectedStyleRow != null) ScrollStylePreviewIntoView(picker, selectedStyleRow);
+        }
+
+        private static void ScrollStylePreviewIntoView(StylePicker picker, RectTransform row)
+        {
+            if (picker?.scroll == null || picker.scroll.content == null || row == null) return;
+            Canvas.ForceUpdateCanvases();
+            RectTransform content = picker.scroll.content;
+            RectTransform viewport = picker.scroll.viewport;
+            float maxOffset = Mathf.Max(0, content.rect.height - viewport.rect.height);
+            if (maxOffset <= 0) return;
+            Bounds bounds = RectTransformUtility.CalculateRelativeRectTransformBounds(content, row);
+            float offset = Mathf.Clamp(-bounds.max.y - 16, 0, maxOffset);
+            picker.scroll.verticalNormalizedPosition = 1f - offset / maxOffset;
+            picker.scroll.StopMovement();
         }
 
         private static bool IsSelectedStyle(StyleChoice choice, StyleOption option)
@@ -1350,7 +2418,10 @@ namespace KeepStyle
         private void CloseStylePicker()
         {
             if (stylePicker?.window != null)
+            {
+                CaptureStylePickerPosition(stylePicker.window.transform as RectTransform);
                 SGModUIResources.CloseWindow(stylePicker.window);
+            }
             stylePicker = null;
         }
 
@@ -1360,6 +2431,7 @@ namespace KeepStyle
             TMP_Text caption = button.GetComponentInChildren<TMP_Text>(true);
             if (caption != null)
             {
+                caption.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
                 if (caption.text != text) caption.text = text;
                 if (caption.fontSize != 26) caption.fontSize = 26;
             }
@@ -1384,6 +2456,14 @@ namespace KeepStyle
             LotUnit lot = GetCurrentLot(census);
             if (lot == null) return;
 
+            if (census.colorPalette != null)
+            {
+                if (lotPalettes.TryGetValue(lot.data.lotIndex, out int savedPalette))
+                    SyncCensusPalette(census, savedPalette);
+                else
+                    SetLotPalette(lot, census.colorPalette.value);
+            }
+
             if (censusStyleButtons.TryGetValue(census, out Button styleButton) &&
                 TryGetStyleOptions(lot, out List<StyleOption> options))
             {
@@ -1391,9 +2471,18 @@ namespace KeepStyle
                 StyleOption current = options.Find(option => option.id == currentStyle);
                 keepStyles.TryGetValue(lot.data.lotIndex, out string savedChoice);
                 StyleChoice choice = DecodeChoice(savedChoice);
-                SetButtonText(styleButton, choice != null && choice.entireGroup ? choice.group + " / All the Group" : current == null ? "Default" : current.label);
-                censusStyleTooltips[census] = choice != null && choice.entireGroup ? choice.group :
-                    current == null ? "Default" : FormatStyleTooltip(current.label, current.group);
+                List<StyleOption> tooltipStyles = new List<StyleOption>();
+                if (choice != null && choice.entireGroup)
+                    tooltipStyles.AddRange(options.FindAll(option => option.id != null && option.group == choice.group));
+                else if (current != null) tooltipStyles.Add(current);
+                string caption = choice != null && choice.entireGroup ? NormalStyleName(choice.group) :
+                    current == null ? "Default" : StyleItemLabel(current.label);
+                SetButtonText(styleButton, caption);
+                censusTooltipStyles[census] = tooltipStyles;
+                censusStyleTooltips[census] = choice == null && current == null ? "Default" :
+                    choice != null && choice.entireGroup ? NormalStyleName(choice.group) :
+                    FormatStyleTooltip(tooltipStyles.Count > 0 ? tooltipStyles[0].label : current?.label ?? choice?.id,
+                        tooltipStyles.Count > 0 ? tooltipStyles[0].group : null);
                 styleButton.interactable = lot.data.state == LotState.Built;
             }
 
@@ -1462,8 +2551,30 @@ namespace KeepStyle
                 appliedConstructionRevisions[lot] = constructionRevision;
             }
 
-            if (!string.IsNullOrEmpty(wanted) && !ApplyChoice(lot, wanted) && registered)
-                LogWarning("Style selection unavailable for lot " + lot.data.lotIndex + ", estate " + lot.estate + "; game selection retained.");
+            if (!string.IsNullOrEmpty(wanted)) ApplyChoice(lot, wanted);
+
+            LotDesigner designer = LotTool._ == null ? null : LotTool._.lotDesigner;
+            if (designer != null && IsConstructionMenuActive(designer) && designer.selectedRCI == lot.rci &&
+                (!registered || lot.data.state == LotState.Provisional) &&
+                (!registered || !lotContexts.TryGetValue(lot.data.lotIndex, out string lotContext) ||
+                    string.Equals(lotContext, ConstructionContext(designer), StringComparison.Ordinal)))
+            {
+                int livePalette = designer.colorDropdown == null
+                    ? (lot.data.colors != null && lot.data.colors.Length > 0 ? lot.data.colors[0].Item1 : 0)
+                    : designer.colorDropdown.value;
+                int palette = GetConstructionPalette(designer, livePalette);
+                ApplyPaletteToLotData(lot, palette);
+                ColorChoice colors = GetConstructionColors(designer);
+                ApplyColorChoiceToLotData(lot, palette, colors);
+                if (registered && lot.data.state == LotState.Provisional)
+                    lotColorChoices[lot.data.lotIndex] = CopyColorChoice(colors);
+            }
+            else if (registered && lot.data.state == LotState.Built && lotColorChoices.TryGetValue(lot.data.lotIndex, out ColorChoice savedColors) &&
+                lotPalettes.TryGetValue(lot.data.lotIndex, out int savedPalette))
+            {
+                ApplyPaletteToLotData(lot, savedPalette);
+                ApplyColorChoiceToLotData(lot, savedPalette, savedColors);
+            }
         }
 
         private static bool IsRegisteredLot(LotUnit lot)
@@ -1494,10 +2605,7 @@ namespace KeepStyle
                     return true;
                 }
             }
-            catch (Exception exception)
-            {
-                Instance?.LogWarning("Could not resolve current style: " + exception.Message);
-            }
+            catch (Exception) { }
             styleId = null;
             return false;
         }
@@ -1519,11 +2627,7 @@ namespace KeepStyle
                 }
                 return true;
             }
-            catch (Exception exception)
-            {
-                Instance?.LogWarning("Could not build style list: " + exception.Message);
-                return false;
-            }
+            catch (Exception) { return false; }
         }
 
         private static bool TryGetStyleOptions(LotUnit lot, out List<StyleOption> options)
@@ -1551,19 +2655,351 @@ namespace KeepStyle
 
         private static string FormatStyleTooltip(string name, string group)
         {
-            return string.IsNullOrEmpty(group) ? name : name + "\nGroup: " + group;
+            string normalizedName = StyleItemLabel(name);
+            string normalizedGroup = NormalStyleName(group);
+            return string.IsNullOrEmpty(normalizedGroup) ? normalizedName : normalizedGroup + "\n" + normalizedName;
+        }
+
+        private void ShowStyleTooltipPreview(ToolTip tooltip)
+        {
+            if (tooltip == null || tooltip.hovered == null || !styleTooltipOptions.TryGetValue(tooltip.hovered, out Func<List<StyleOption>> getOptions))
+            {
+                HideStyleTooltipPreview(tooltip);
+                return;
+            }
+            List<StyleOption> options = getOptions?.Invoke();
+            if (options == null)
+            {
+                HideStyleTooltipPreview(tooltip);
+                return;
+            }
+            options = options.FindAll(option => option != null && !string.IsNullOrEmpty(option.id) && option.family != null);
+            if (options.Count == 0)
+            {
+                HideStyleTooltipPreview(tooltip);
+                return;
+            }
+
+            bool groupPreview = (styleTooltipGroupSelection.TryGetValue(tooltip.hovered, out Func<bool> isGroup) && isGroup()) || options.Count > 1;
+            TooltipPaletteState paletteState = styleTooltipPalettes.TryGetValue(tooltip.hovered, out Func<TooltipPaletteState> getPalette)
+                ? getPalette?.Invoke() : null;
+            string paletteKey = paletteState == null ? "none" : paletteState.paletteIndex + ":" + paletteState.primaryColor + ":" + paletteState.secondaryColor;
+            string heading = GetStyleTooltipGroupHeading(options);
+            string previewKey = heading + "|" + (groupPreview ? "group|" : "style|") + paletteKey + "|" +
+                string.Join("|", options.ConvertAll(option => SGModBuilding.FamilyKey(option.family) + ":" + option.id));
+            StyleTooltipPreview state = GetStyleTooltipPreview(tooltip);
+            if (state.key == previewKey && state.panel != null && state.panel.gameObject.activeSelf) return;
+            if (state.panel != null)
+            {
+                UnityEngine.Object.Destroy(state.panel.gameObject);
+                state.panel = null;
+            }
+            if (!state.nativeStateCaptured)
+            {
+                state.nativeTextEnabled = tooltip.text != null && tooltip.text.enabled;
+                state.nativeBackgroundEnabled = tooltip.backgroundImage != null && tooltip.backgroundImage.enabled;
+                state.nativeStateCaptured = true;
+            }
+            if (tooltip.text != null) tooltip.text.enabled = false;
+            if (tooltip.backgroundImage != null) tooltip.backgroundImage.enabled = false;
+            state.key = previewKey;
+            RectTransform canvasRect = tooltip.canvasRect;
+            float panelWidth = Mathf.Min(1280, Mathf.Max(760, canvasRect.rect.width - 80));
+            int columns = groupPreview ? (panelWidth >= 1200 ? 4 : panelWidth >= 860 ? 3 : 2) : 1;
+            float tileGap = groupPreview ? 8 : 0;
+            int rows = groupPreview ? Mathf.CeilToInt(options.Count / (float)columns) : 1;
+            float paletteHeight = paletteState == null ? 0 : 136;
+            float titleHeight = GetStyleTooltipHeadingHeight(heading, panelWidth, canvasRect.rect.height);
+            float tileSize = groupPreview ? 304 : 340;
+            float previewSize = groupPreview ? 224 : 256;
+            if (groupPreview)
+            {
+                float availableRowsHeight = Mathf.Max(156, canvasRect.rect.height - 64 - titleHeight - paletteHeight - 24);
+                float maxTileHeight = (availableRowsHeight - Mathf.Max(0, rows - 1) * tileGap) / rows;
+                tileSize = Mathf.Max(152, Mathf.Min(tileSize, maxTileHeight));
+                previewSize = Mathf.Max(72, Mathf.Min(previewSize, tileSize - 80));
+            }
+            float panelHeight = titleHeight + paletteHeight + rows * (tileSize + tileGap) + 24;
+
+            GameObject panelObject = new GameObject("Keep Style Tooltip Overlay", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(CanvasGroup));
+            panelObject.transform.SetParent(canvasRect, false);
+            state.panel = panelObject.GetComponent<RectTransform>();
+            state.panel.anchorMin = new Vector2(.5f, .5f);
+            state.panel.anchorMax = new Vector2(.5f, .5f);
+            state.panel.pivot = new Vector2(.5f, .5f);
+            state.panel.anchoredPosition = Vector2.zero;
+            state.panel.sizeDelta = new Vector2(panelWidth, panelHeight);
+            Image backgroundImage = panelObject.GetComponent<Image>();
+            backgroundImage.sprite = GetSolidTooltipSprite();
+            backgroundImage.color = new Color(.018f, .035f, .042f, 1f);
+            backgroundImage.type = Image.Type.Simple;
+            backgroundImage.raycastTarget = false;
+            CanvasGroup overlayGroup = panelObject.GetComponent<CanvasGroup>();
+            overlayGroup.alpha = tooltip.canvasGroup == null ? 1f : tooltip.canvasGroup.alpha;
+            overlayGroup.blocksRaycasts = false;
+            overlayGroup.interactable = false;
+            Canvas overlay = panelObject.AddComponent<Canvas>();
+            overlay.overrideSorting = true;
+            Canvas rootCanvas = canvasRect.GetComponent<Canvas>();
+            overlay.sortingLayerID = rootCanvas == null ? 0 : rootCanvas.sortingLayerID;
+            overlay.sortingOrder = (rootCanvas == null ? 0 : rootCanvas.sortingOrder) + 10;
+
+            CreateStyleTooltipHeading(state.panel, heading, titleHeight);
+            if (paletteState != null) CreateStyleTooltipPaletteRow(state.panel, paletteState, titleHeight);
+
+            for (int i = 0; i < options.Count; i++)
+            {
+                StyleOption option = options[i];
+                RectTransform tile = CreateStyleTooltipTile(state.panel, i, columns, tileSize, tileGap, previewSize,
+                    titleHeight + paletteHeight + 8, option);
+                Image preview = tile.Find("Preview").GetComponent<Image>();
+                RequestStylePreview(option, sprite =>
+                {
+                    if (sprite == null || tooltip == null || tooltip.hovered == null ||
+                        !styleTooltipImages.TryGetValue(tooltip, out StyleTooltipPreview current) || current.key != previewKey || preview == null) return;
+                    preview.sprite = sprite;
+                    preview.color = Color.white;
+                    preview.preserveAspect = true;
+                });
+            }
+        }
+
+        private StyleTooltipPreview GetStyleTooltipPreview(ToolTip tooltip)
+        {
+            if (styleTooltipImages.TryGetValue(tooltip, out StyleTooltipPreview existing)) return existing;
+            StyleTooltipPreview state = new StyleTooltipPreview();
+            styleTooltipImages[tooltip] = state;
+            return state;
+        }
+
+        private static Sprite GetSolidTooltipSprite()
+        {
+            if (solidTooltipSprite != null) return solidTooltipSprite;
+            Texture2D texture = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            texture.SetPixel(0, 0, Color.white);
+            texture.Apply();
+            solidTooltipSprite = Sprite.Create(texture, new Rect(0, 0, 1, 1), new Vector2(.5f, .5f), 1f);
+            solidTooltipSprite.hideFlags = HideFlags.HideAndDontSave;
+            return solidTooltipSprite;
+        }
+
+        private static float GetStyleTooltipHeadingHeight(string text, float panelWidth, float canvasHeight)
+        {
+            TMP_Text sample = ToolTip._ == null ? null : ToolTip._.text;
+            if (sample == null || string.IsNullOrEmpty(text)) return 60;
+            float oldFontSize = sample.fontSize;
+            bool oldAutoSizing = sample.enableAutoSizing;
+            bool oldWordWrapping = sample.enableWordWrapping;
+            sample.fontSize = 36;
+            sample.enableAutoSizing = false;
+            sample.enableWordWrapping = true;
+            float maxHeight = Mathf.Max(60, canvasHeight - 200);
+            float preferredHeight = sample.GetPreferredValues(text, Mathf.Max(120, panelWidth - 64), maxHeight).y;
+            sample.fontSize = oldFontSize;
+            sample.enableAutoSizing = oldAutoSizing;
+            sample.enableWordWrapping = oldWordWrapping;
+            return Mathf.Clamp(preferredHeight + 20, 60, maxHeight);
+        }
+
+        private static string GetStyleTooltipGroupHeading(List<StyleOption> options)
+        {
+            List<string> groups = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (options != null)
+            {
+                foreach (StyleOption option in options)
+                {
+                    string group = NormalStyleName(option?.group);
+                    if (!string.IsNullOrWhiteSpace(group) && seen.Add(group)) groups.Add(group);
+                }
+            }
+            return string.Join(", ", groups);
+        }
+
+        private static void CreateStyleTooltipHeading(RectTransform parent, string text, float height)
+        {
+            GameObject headingObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, parent, false);
+            headingObject.name = "Style Tooltip Heading";
+            TMP_Text heading = headingObject.GetComponent<TMP_Text>();
+            heading.enabled = true;
+            heading.text = text;
+            heading.color = Color.white;
+            heading.fontStyle = (heading.fontStyle & ~(FontStyles.UpperCase | FontStyles.SmallCaps)) | FontStyles.Bold;
+            heading.fontSize = 36;
+            heading.enableAutoSizing = false;
+            heading.enableWordWrapping = true;
+            heading.overflowMode = TextOverflowModes.Overflow;
+            heading.alignment = TextAlignmentOptions.MidlineLeft;
+            heading.raycastTarget = false;
+            RectTransform rect = heading.rectTransform;
+            rect.anchorMin = new Vector2(0, 1);
+            rect.anchorMax = new Vector2(1, 1);
+            rect.pivot = new Vector2(0, 1);
+            rect.anchoredPosition = new Vector2(32, -6);
+            rect.sizeDelta = new Vector2(-64, height - 12);
+            LayoutElement layout = heading.GetComponent<LayoutElement>();
+            if (layout != null) layout.ignoreLayout = true;
+        }
+
+        private static void CreateStyleTooltipPaletteRow(RectTransform parent, TooltipPaletteState state, float topOffset)
+        {
+            if (parent == null || state == null || ColorManager._?.wallColorSets == null ||
+                state.paletteIndex < 0 || state.paletteIndex >= ColorManager._.wallColorSets.Length) return;
+            ColorSet palette = ColorManager._.wallColorSets[state.paletteIndex];
+            if (palette?.colorSet == null) return;
+
+            GameObject rowObject = new GameObject("Selected Palette", typeof(RectTransform));
+            rowObject.transform.SetParent(parent, false);
+            RectTransform row = rowObject.GetComponent<RectTransform>();
+            row.anchorMin = new Vector2(0, 1);
+            row.anchorMax = new Vector2(1, 1);
+            row.pivot = new Vector2(0, 1);
+            row.anchoredPosition = new Vector2(0, -topOffset);
+            row.sizeDelta = new Vector2(-16, 136);
+
+            const float dotSize = 48;
+            const float dotStep = 54;
+            const float firstDotX = 48;
+            for (int i = 0; i < palette.colorSet.Length; i++)
+            {
+                GameObject dotObject = new GameObject("Palette color " + (i + 1), typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+                dotObject.transform.SetParent(row, false);
+                RectTransform dotRect = dotObject.GetComponent<RectTransform>();
+                dotRect.anchorMin = new Vector2(0, 1);
+                dotRect.anchorMax = new Vector2(0, 1);
+                dotRect.pivot = new Vector2(.5f, .5f);
+                dotRect.anchoredPosition = new Vector2(firstDotX + i * dotStep, -68);
+                dotRect.sizeDelta = new Vector2(dotSize, dotSize);
+                Image dot = dotObject.GetComponent<Image>();
+                dot.sprite = GetPaletteSwatchSprite();
+                dot.preserveAspect = true;
+                dot.raycastTarget = false;
+                dot.color = palette.colorSet[i];
+            }
+
+            AddColorArrow(row, state.primaryColor, palette.colorSet.Length, firstDotX, dotStep, false);
+            AddColorArrow(row, state.secondaryColor, palette.colorSet.Length, firstDotX, dotStep, true);
+
+            GameObject labelObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, row, false);
+            labelObject.name = "Palette Name";
+            TMP_Text label = labelObject.GetComponent<TMP_Text>();
+            label.enabled = true;
+            label.text = NormalStyleName(string.IsNullOrEmpty(palette.paletteName) ? "Color scheme" : palette.paletteName);
+            label.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
+            label.color = Color.white;
+            label.fontSize = 44;
+            label.enableAutoSizing = false;
+            label.enableWordWrapping = false;
+            label.overflowMode = TextOverflowModes.Ellipsis;
+            label.alignment = TextAlignmentOptions.MidlineLeft;
+            label.raycastTarget = false;
+            RectTransform labelRect = label.rectTransform;
+            labelRect.anchorMin = new Vector2(0, 0);
+            labelRect.anchorMax = new Vector2(1, 1);
+            labelRect.offsetMin = new Vector2(firstDotX + palette.colorSet.Length * dotStep + 20, 12);
+            labelRect.offsetMax = new Vector2(-16, -12);
+            LayoutElement layout = label.GetComponent<LayoutElement>();
+            if (layout != null) layout.ignoreLayout = true;
+        }
+
+        private static void AddColorArrow(RectTransform parent, int colorIndex, int colorCount,
+            float firstDotX, float dotStep, bool secondary)
+        {
+            if (parent == null || colorIndex < 0 || colorIndex >= colorCount) return;
+            GameObject arrowObject = new GameObject(secondary ? "Secondary color" : "Primary color", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+            arrowObject.transform.SetParent(parent, false);
+            RectTransform arrowRect = arrowObject.GetComponent<RectTransform>();
+            arrowRect.anchorMin = new Vector2(0, 1);
+            arrowRect.anchorMax = new Vector2(0, 1);
+            arrowRect.pivot = new Vector2(.5f, .5f);
+            arrowRect.anchoredPosition = new Vector2(firstDotX + colorIndex * dotStep, secondary ? -128 : -8);
+            arrowRect.sizeDelta = new Vector2(40, 40);
+            Image arrow = arrowObject.GetComponent<Image>();
+            arrow.sprite = GetGroupArrow(false);
+            arrow.preserveAspect = true;
+            arrow.raycastTarget = false;
+            arrow.color = new Color(1f, .72f, .28f, 1f);
+            if (secondary) arrowRect.localEulerAngles = new Vector3(0, 0, 180);
+        }
+
+        private void SyncStyleTooltipOverlay(ToolTip tooltip)
+        {
+            if (tooltip == null || !styleTooltipImages.TryGetValue(tooltip, out StyleTooltipPreview state) || state.panel == null) return;
+            CanvasGroup group = state.panel.GetComponent<CanvasGroup>();
+            if (group != null && tooltip.canvasGroup != null) group.alpha = tooltip.canvasGroup.alpha;
+        }
+
+        private static RectTransform CreateStyleTooltipTile(RectTransform panel, int index, int columns,
+            float tileSize, float tileGap, float previewSize, float topOffset, StyleOption option)
+        {
+            GameObject tileObject = new GameObject("Style " + option.label, typeof(RectTransform));
+            tileObject.transform.SetParent(panel, false);
+            RectTransform tile = tileObject.GetComponent<RectTransform>();
+            tile.anchorMin = new Vector2(0, 1);
+            tile.anchorMax = new Vector2(0, 1);
+            tile.pivot = new Vector2(0, 1);
+            float panelWidth = panel.rect.width > 0 ? panel.rect.width : columns == 1 ? tileSize : 560;
+            float columnWidth = Mathf.Max(previewSize + 8,
+                (panelWidth - 16 - Mathf.Max(0, columns - 1) * tileGap) / columns);
+            float x = 8 + (index % columns) * (columnWidth + tileGap);
+            float y = -topOffset - (index / columns) * (tileSize + tileGap);
+            tile.anchoredPosition = new Vector2(x, y);
+            tile.sizeDelta = new Vector2(columnWidth, tileSize);
+
+            GameObject previewObject = new GameObject("Preview", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+            previewObject.transform.SetParent(tile, false);
+            RectTransform previewRect = previewObject.GetComponent<RectTransform>();
+            previewRect.anchorMin = new Vector2(.5f, 1);
+            previewRect.anchorMax = new Vector2(.5f, 1);
+            previewRect.pivot = new Vector2(.5f, 1);
+            previewRect.anchoredPosition = new Vector2(0, -8);
+            previewRect.sizeDelta = new Vector2(previewSize, previewSize);
+            Image preview = previewObject.GetComponent<Image>();
+            preview.raycastTarget = false;
+            preview.preserveAspect = true;
+
+            GameObject labelObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, tile, false);
+            labelObject.name = "Style Name";
+            TMP_Text label = labelObject.GetComponent<TMP_Text>();
+            label.enabled = true;
+            label.text = StyleItemLabel(option.label) + "\n" + NormalStyleName(option.group);
+            label.color = Color.white;
+            label.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
+            label.fontSize = 20;
+            label.enableAutoSizing = false;
+            label.enableWordWrapping = true;
+            label.alignment = TextAlignmentOptions.Center;
+            label.overflowMode = TextOverflowModes.Overflow;
+            label.raycastTarget = false;
+            RectTransform labelRect = label.rectTransform;
+            labelRect.anchorMin = Vector2.zero;
+            labelRect.anchorMax = new Vector2(1, 0);
+            labelRect.pivot = new Vector2(.5f, 0);
+            labelRect.offsetMin = new Vector2(4, 0);
+            labelRect.offsetMax = new Vector2(-4, tileSize - previewSize - 8);
+            LayoutElement labelLayout = label.GetComponent<LayoutElement>();
+            if (labelLayout != null) labelLayout.ignoreLayout = true;
+            return tile;
+        }
+
+        private void HideStyleTooltipPreview(ToolTip tooltip)
+        {
+            if (tooltip == null || !styleTooltipImages.TryGetValue(tooltip, out StyleTooltipPreview state)) return;
+            if (state.panel != null) state.panel.gameObject.SetActive(false);
+            if (state.nativeStateCaptured)
+            {
+                if (tooltip.text != null) tooltip.text.enabled = state.nativeTextEnabled;
+                if (tooltip.backgroundImage != null) tooltip.backgroundImage.enabled = state.nativeBackgroundEnabled;
+                state.nativeStateCaptured = false;
+            }
+            state.key = null;
         }
 
         private static StyleOption GetStyleDisplay(Set style, int index)
         {
-            string name = string.IsNullOrEmpty(style.contentID) ? "Style " + (index + 1) : style.name;
+            string name = string.IsNullOrEmpty(style.name) ? "Style " + (index + 1) : style.name;
             string group = StyleGroup(style, name);
-            if (name.IndexOf('/') < 0 && string.Equals(name, group, StringComparison.OrdinalIgnoreCase))
-            {
-                int contentSeparator = style.contentID == null ? -1 : style.contentID.LastIndexOf('/');
-                if (contentSeparator >= 0 && contentSeparator < style.contentID.Length - 1)
-                    name = style.contentID.Substring(contentSeparator + 1).Trim();
-            }
             return new StyleOption { label = StyleItemLabel(name), group = group, index = index };
         }
 
@@ -1626,13 +3062,14 @@ namespace KeepStyle
 
         private static string StyleItemLabel(string label)
         {
+            if (string.IsNullOrWhiteSpace(label)) return label;
             int slash = label.IndexOf('/');
-            return NormalStyleName(slash > 0 ? label.Substring(slash + 1).Trim() : label);
+            return NormalStyleName(slash >= 0 ? label.Substring(slash + 1).Trim() : label.Trim());
         }
 
         private static string StyleGroup(Set style, string label)
         {
-            int slash = label.IndexOf('/');
+            int slash = string.IsNullOrEmpty(label) ? -1 : label.IndexOf('/');
             if (slash > 0) return NormalStyleName(label.Substring(0, slash).Trim());
             if (!string.IsNullOrEmpty(style.contentID))
             {
@@ -1673,10 +3110,7 @@ namespace KeepStyle
                     return true;
                 }
             }
-            catch (Exception exception)
-            {
-                Instance?.LogWarning("Could not apply style " + styleId + ": " + exception.Message);
-            }
+            catch (Exception) { }
             return false;
         }
 
@@ -1757,7 +3191,7 @@ namespace KeepStyle
             private static void ApplySelectedStyle(LotUnit lu)
             {
                 try { Instance?.ApplyStyleAfterOriginalPick(lu); }
-                catch (Exception exception) { Instance?.LogError("ConstructBlockData style selection failed: " + exception); }
+                catch (Exception) { }
             }
         }
 
@@ -1796,6 +3230,83 @@ namespace KeepStyle
             }
         }
 
+        [HarmonyPatch(typeof(TMP_Dropdown), "Show")]
+        private static class PaletteDropdownShowPatch
+        {
+            private static void Prefix(TMP_Dropdown __instance)
+            {
+                Instance?.PrepareStylePickerPalettePopup(__instance);
+            }
+
+            private static void Postfix(TMP_Dropdown __instance)
+            {
+                Instance?.PaintStylePickerPalettePopup(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTip), "ShowGameObjectRawName")]
+        private static class StyleTooltipShowPatch
+        {
+            private static void Postfix(ToolTip __instance)
+            {
+                Instance?.ShowStyleTooltipPreview(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTip), "ShowText")]
+        private static class OtherTooltipTextPatch
+        {
+            private static void Prefix(ToolTip __instance)
+            {
+                Instance?.HideStyleTooltipPreview(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTip), "Show")]
+        private static class OtherTooltipLocPatch
+        {
+            private static void Prefix(ToolTip __instance)
+            {
+                Instance?.HideStyleTooltipPreview(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTip), "ShowCustom")]
+        private static class OtherTooltipCustomPatch
+        {
+            private static void Prefix(ToolTip __instance)
+            {
+                Instance?.HideStyleTooltipPreview(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTip), "Hide")]
+        private static class StyleTooltipHidePatch
+        {
+            private static void Postfix(ToolTip __instance)
+            {
+                Instance?.HideStyleTooltipPreview(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTip), "Update")]
+        private static class StyleTooltipUpdatePatch
+        {
+            private static void Postfix(ToolTip __instance)
+            {
+                Instance?.SyncStyleTooltipOverlay(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTip), "HideInstant")]
+        private static class StyleTooltipHideInstantPatch
+        {
+            private static void Postfix(ToolTip __instance)
+            {
+                Instance?.HideStyleTooltipPreview(__instance);
+            }
+        }
+
         [HarmonyPatch(typeof(Census), "SetupArchitectControls")]
         private static class SetupArchitectControlsPatch
         {
@@ -1820,6 +3331,29 @@ namespace KeepStyle
             private static void Postfix(Census __instance, int setToChange)
             {
                 if (setToChange == 0) Instance?.CaptureChangedCensusStyle(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(Census), "PaletteChanged")]
+        private static class CensusPaletteChangedPatch
+        {
+            private static void Prefix(Census __instance, bool updateMesh)
+            {
+                if (updateMesh) PreserveCensusPaletteColors(__instance);
+            }
+
+            private static void Postfix(Census __instance)
+            {
+                Instance?.CaptureLotPalette(__instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(LotDesigner), nameof(LotDesigner.PaletteChanged))]
+        private static class ConstructionPaletteChangedPatch
+        {
+            private static void Postfix(LotDesigner __instance)
+            {
+                Instance?.CaptureConstructionPalette(__instance);
             }
         }
 
