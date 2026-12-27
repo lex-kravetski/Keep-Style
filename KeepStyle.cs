@@ -6,6 +6,7 @@ using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
 using HarmonyLib;
+using Newtonsoft.Json;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -21,19 +22,18 @@ namespace KeepStyle
             public bool allowShorterSteppedBuildings;
         }
 
+
         [Serializable]
-        private sealed class SaveData
+        private class SaveData
         {
             public List<StyleRule> keepStyles = new List<StyleRule>();
             public List<StyleRule> pendingStyles = new List<StyleRule>();
-            public List<ZoneStyleRule> constructionStyles = new List<ZoneStyleRule>();
             public List<PaletteRule> lotPalettes = new List<PaletteRule>();
-            public List<ZonePaletteRule> constructionPalettes = new List<ZonePaletteRule>();
             public List<LotColorRule> lotColors = new List<LotColorRule>();
-            public List<ZoneColorRule> constructionColors = new List<ZoneColorRule>();
             public List<LotContext> lotContexts = new List<LotContext>();
-            public List<GroupState> styleGroups = new List<GroupState>();
         }
+
+
 
         [Serializable]
         private sealed class StyleRule
@@ -42,13 +42,6 @@ namespace KeepStyle
             public string styleId;
         }
 
-        [Serializable]
-        private sealed class ZoneStyleRule
-        {
-            public int zoneType;
-            public string styleId;
-            public string context;
-        }
 
         [Serializable]
         private sealed class LotContext
@@ -64,13 +57,6 @@ namespace KeepStyle
             public int paletteIndex;
         }
 
-        [Serializable]
-        private sealed class ZonePaletteRule
-        {
-            public int zoneType;
-            public int paletteIndex;
-            public string context;
-        }
 
         [Serializable]
         private sealed class LotColorRule
@@ -80,13 +66,17 @@ namespace KeepStyle
             public int secondary = -1;
         }
 
+
         [Serializable]
-        private sealed class ZoneColorRule
+        private sealed class ConstructionTabState
         {
-            public int zoneType;
+            public string tabId;
             public string context;
-            public int primary = -1;
-            public int secondary = -1;
+            public int zoneType;
+            public string styleChoice;
+            public int paletteIndex = -1;
+            public int primaryColor = -1;
+            public int secondaryColor = -1;
         }
 
         private sealed class ColorChoice
@@ -106,12 +96,10 @@ namespace KeepStyle
         private sealed class StyleGroupSettings
         {
             public List<GroupState> groups = new List<GroupState>();
-            public bool hasPickerPosition;
-            public float pickerX;
-            public float pickerY;
-            public List<ZoneStyleRule> constructionStyles = new List<ZoneStyleRule>();
-            public List<ZonePaletteRule> constructionPalettes = new List<ZonePaletteRule>();
-            public List<ZoneColorRule> constructionColors = new List<ZoneColorRule>();
+            public bool hasWindowPosition;
+            public float windowPositionX;
+            public float windowPositionY;
+            public List<ConstructionTabState> constructionTabs = new List<ConstructionTabState>();
         }
 
         private sealed class ConstructionUi
@@ -126,6 +114,7 @@ namespace KeepStyle
             public Vector2 colorAnchoredPosition;
             public Vector2 captionAnchoredPosition;
             public bool layoutConfigured;
+            public string lastSavedContext;
             public string displayedChoice;
             public StyleChoice decodedChoice;
             public string tooltip;
@@ -156,12 +145,11 @@ namespace KeepStyle
         }
 
         private const string ChoicePrefix = "keepstyle:choice:";
-        private const string LegacyBuiltInGroupName = "In-Game";
         private const string BuiltInGroupName = "Built-In";
 
         private static string NormalizeStyleGroup(string group)
         {
-            return string.Equals(group, LegacyBuiltInGroupName, StringComparison.Ordinal) ? BuiltInGroupName : group;
+            return group;
         }
 
         private static string EncodeChoice(string id, string group, bool entireGroup)
@@ -214,6 +202,7 @@ namespace KeepStyle
             public string path;
             public BuildingSets family;
             public int index;
+            public bool diagnose;
         }
 
         private sealed class StyleTooltipPreview
@@ -241,12 +230,14 @@ namespace KeepStyle
         private readonly Dictionary<int, string> pendingStyles = new Dictionary<int, string>();
         private readonly Dictionary<int, string> constructionStyles = new Dictionary<int, string>();
         private readonly Dictionary<string, string> contextualConstructionStyles = new Dictionary<string, string>();
+        private readonly Dictionary<string, int> contextualConstructionZoneTypes = new Dictionary<string, int>();
         private readonly Dictionary<int, int> lotPalettes = new Dictionary<int, int>();
         private readonly Dictionary<int, int> constructionPalettes = new Dictionary<int, int>();
         private readonly Dictionary<string, int> contextualConstructionPalettes = new Dictionary<string, int>();
         private readonly Dictionary<int, ColorChoice> lotColorChoices = new Dictionary<int, ColorChoice>();
         private readonly Dictionary<int, ColorChoice> constructionColorChoices = new Dictionary<int, ColorChoice>();
         private readonly Dictionary<string, ColorChoice> contextualConstructionColorChoices = new Dictionary<string, ColorChoice>();
+        private readonly Dictionary<string, ConstructionTabState> constructionTabStates = new Dictionary<string, ConstructionTabState>();
         private readonly Dictionary<int, string> lotContexts = new Dictionary<int, string>();
         private readonly Dictionary<string, bool> collapsedStyleGroups = new Dictionary<string, bool>();
         private readonly Dictionary<LotDesigner, ConstructionUi> constructionUIs = new Dictionary<LotDesigner, ConstructionUi>();
@@ -273,10 +264,13 @@ namespace KeepStyle
         private static Sprite expandedGroupArrow;
         private static Sprite solidTooltipSprite;
         private static readonly FieldInfo DropdownPopupField = AccessTools.Field(typeof(TMP_Dropdown), "m_Dropdown");
+        private static readonly object KeepStyleLogLock = new object();
 
         private int constructionRevision;
         private StylePicker stylePicker;
         private bool stylePreviewQueueRunning;
+        private int previewDiagnosticsBuiltIn;
+        private int previewDiagnosticsModded;
         private static int contextFrame = -1;
         private static LotDesigner contextDesigner;
         private static string cachedContext;
@@ -288,18 +282,60 @@ namespace KeepStyle
         private static readonly Dictionary<string, StyleOption> styleDisplayCache = new Dictionary<string, StyleOption>();
         private Vector2 stylePickerPosition;
         private bool hasStylePickerPosition;
-        private const string CollapsedGroupsPrefsKey = "KeepStyle.CollapsedStyleGroups";
-        private const string LegacyCollapsedGroupsPrefsKey = "FixedStyle.CollapsedStyleGroups";
-        private const string StyleGroupSettingsFileName = "style-groups.json";
+        private StyleGroupSettings persistentData = new StyleGroupSettings();
+        private const string GlobalSettingsFileName = "KeepStyle.json";
+        private const string CityDataFileName = "lot-state.json";
+        private const string PreviewCacheVersion = "preview-v14";
+
+        private static void WriteKeepStyleLog(string message)
+        {
+            KeepStyleMod mod = Instance;
+            if (mod == null || string.IsNullOrEmpty(mod.SettingsFolder)) return;
+            try
+            {
+                Directory.CreateDirectory(mod.SettingsFolder);
+                string path = Path.Combine(mod.SettingsFolder, "KeepStyle.log");
+                string line = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture) + " " + message + Environment.NewLine;
+                lock (KeepStyleLogLock)
+                    File.AppendAllText(path, line, new System.Text.UTF8Encoding(false));
+            }
+            catch (Exception) { }
+        }
 
         public override void OnLoad()
         {
             Instance = this;
-            settings = SGModSettings.Load<Settings>(this);
-            LoadCollapsedStyleGroupsFromPrefs();
+            CleanupOldPreviewCache();
+            settings = SGModSettings.Load<Settings>(this) ?? new Settings();
+            LoadPersistentData();
+            SaveKeepStyleJson();
             Harmony.PatchAll(typeof(KeepStyleMod).Assembly);
             SGModAPI.LotBuilt += OnLotBuilt;
             SGModAPI.LotRemoved += OnLotRemoved;
+        }
+
+        private void CleanupOldPreviewCache()
+        {
+            string currentFolder = Path.Combine(SettingsFolder, "style-previews");
+            string legacyFolder = Path.Combine(Application.persistentDataPath, "KeepStyle", "style-previews");
+            string currentSuffix = Uri.EscapeDataString("|" + PreviewCacheVersion) + ".png";
+            foreach (string folder in new[] { currentFolder, legacyFolder })
+            {
+                try
+                {
+                    if (!Directory.Exists(folder)) continue;
+                    bool current = string.Equals(Path.GetFullPath(folder), Path.GetFullPath(currentFolder), StringComparison.OrdinalIgnoreCase);
+                    foreach (string path in Directory.EnumerateFiles(folder, "*.png", SearchOption.TopDirectoryOnly))
+                    {
+                        if (current && Path.GetFileName(path).EndsWith(currentSuffix, StringComparison.OrdinalIgnoreCase)) continue;
+                        try { File.Delete(path); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
 
         public override void OnSettingsUI(SGModSettingsUI ui)
@@ -324,6 +360,7 @@ namespace KeepStyle
             pendingStyles.Clear();
             constructionStyles.Clear();
             contextualConstructionStyles.Clear();
+            contextualConstructionZoneTypes.Clear();
             lotPalettes.Clear();
             constructionPalettes.Clear();
             contextualConstructionPalettes.Clear();
@@ -331,7 +368,7 @@ namespace KeepStyle
             constructionColorChoices.Clear();
             contextualConstructionColorChoices.Clear();
             lotContexts.Clear();
-            LoadConstructionPreferencesFromFile();
+            LoadConstructionPreferences(persistentData);
             constructionUIs.Clear();
             keepToggles.Clear();
             placedKeepToggles.Clear();
@@ -374,32 +411,13 @@ namespace KeepStyle
 
         public override void OnLoadData(string folder)
         {
-            string path = Path.Combine(folder, "styles.json");
-            if (!File.Exists(path)) return;
-
-            try
+            string path = Path.Combine(folder, CityDataFileName);
+            if (File.Exists(path))
             {
-                SaveData data = JsonUtility.FromJson<SaveData>(File.ReadAllText(path));
-                if (data == null) return;
-                LoadRules(data.keepStyles, keepStyles);
-                LoadRules(data.pendingStyles, pendingStyles);
-                LoadZoneStyles(data.constructionStyles, constructionStyles);
-                LoadPaletteRules(data.lotPalettes, lotPalettes);
-                LoadZonePalettes(data.constructionPalettes, constructionPalettes, contextualConstructionPalettes);
-                LoadLotColors(data.lotColors, lotColorChoices);
-                LoadZoneColors(data.constructionColors, constructionColorChoices, contextualConstructionColorChoices);
-                if (data.constructionStyles != null)
-                    foreach (ZoneStyleRule rule in data.constructionStyles)
-                        if (rule != null && !string.IsNullOrEmpty(rule.context))
-                            contextualConstructionStyles[rule.context] = rule.styleId ?? string.Empty;
-                if (data.lotContexts != null)
-                    foreach (LotContext rule in data.lotContexts)
-                        if (rule != null && rule.lotIndex >= 0 && !string.IsNullOrEmpty(rule.context))
-                            lotContexts[rule.lotIndex] = rule.context;
-                LoadMissingGroupStates(data.styleGroups, collapsedStyleGroups);
-                SaveCollapsedStyleGroupsToFile();
+                SaveData data = JsonConvert.DeserializeObject<SaveData>(File.ReadAllText(path));
+                if (data == null) throw new InvalidDataException("Keep Style city data is empty.");
+                LoadCityData(data);
             }
-            catch (Exception) { }
         }
 
         public override void OnSave(string folder)
@@ -409,23 +427,12 @@ namespace KeepStyle
             {
                 keepStyles = ToRules(keepStyles),
                 pendingStyles = ToRules(pendingStyles),
-                constructionStyles = ToZoneRules(constructionStyles),
                 lotPalettes = ToPaletteRules(lotPalettes),
-                constructionPalettes = ToZonePaletteRules(constructionPalettes),
-                lotColors = ToLotColors(lotColorChoices),
-                constructionColors = ToZoneColors(constructionColorChoices),
-                styleGroups = ToGroupStates(collapsedStyleGroups)
+                lotColors = ToLotColors(lotColorChoices)
             };
-            foreach (KeyValuePair<string, string> pair in contextualConstructionStyles)
-                data.constructionStyles.Add(new ZoneStyleRule { context = pair.Key, styleId = pair.Value });
-            foreach (KeyValuePair<string, int> pair in contextualConstructionPalettes)
-                data.constructionPalettes.Add(new ZonePaletteRule { context = pair.Key, paletteIndex = pair.Value });
-            foreach (KeyValuePair<string, ColorChoice> pair in contextualConstructionColorChoices)
-                data.constructionColors.Add(new ZoneColorRule { context = pair.Key, primary = pair.Value.primary, secondary = pair.Value.secondary });
             foreach (KeyValuePair<int, string> pair in lotContexts)
                 data.lotContexts.Add(new LotContext { lotIndex = pair.Key, context = pair.Value });
-            File.WriteAllText(Path.Combine(folder, "styles.json"), JsonUtility.ToJson(data));
-            SaveCollapsedStyleGroupsToFile();
+            File.WriteAllText(Path.Combine(folder, CityDataFileName), JsonConvert.SerializeObject(data, Formatting.Indented));
         }
 
         private static void LoadRules(List<StyleRule> rules, Dictionary<int, string> target)
@@ -446,23 +453,7 @@ namespace KeepStyle
             return result;
         }
 
-        private static void LoadZoneStyles(List<ZoneStyleRule> rules, Dictionary<int, string> target)
-        {
-            if (rules == null) return;
-            foreach (ZoneStyleRule rule in rules)
-            {
-                if (rule != null && string.IsNullOrEmpty(rule.context) && !string.IsNullOrEmpty(rule.styleId))
-                    target[rule.zoneType] = rule.styleId;
-            }
-        }
 
-        private static List<ZoneStyleRule> ToZoneRules(Dictionary<int, string> source)
-        {
-            List<ZoneStyleRule> result = new List<ZoneStyleRule>(source.Count);
-            foreach (KeyValuePair<int, string> pair in source)
-                result.Add(new ZoneStyleRule { zoneType = pair.Key, styleId = pair.Value });
-            return result;
-        }
 
         private static void LoadPaletteRules(List<PaletteRule> rules, Dictionary<int, int> target)
         {
@@ -480,24 +471,7 @@ namespace KeepStyle
             return result;
         }
 
-        private static void LoadZonePalettes(List<ZonePaletteRule> rules, Dictionary<int, int> byZone, Dictionary<string, int> byContext)
-        {
-            if (rules == null) return;
-            foreach (ZonePaletteRule rule in rules)
-            {
-                if (rule == null || rule.paletteIndex < 0) continue;
-                if (string.IsNullOrEmpty(rule.context)) byZone[rule.zoneType] = rule.paletteIndex;
-                else byContext[rule.context] = rule.paletteIndex;
-            }
-        }
 
-        private static List<ZonePaletteRule> ToZonePaletteRules(Dictionary<int, int> source)
-        {
-            List<ZonePaletteRule> result = new List<ZonePaletteRule>(source.Count);
-            foreach (KeyValuePair<int, int> pair in source)
-                result.Add(new ZonePaletteRule { zoneType = pair.Key, paletteIndex = pair.Value });
-            return result;
-        }
 
         private static void LoadLotColors(List<LotColorRule> rules, Dictionary<int, ColorChoice> target)
         {
@@ -515,25 +489,7 @@ namespace KeepStyle
             return result;
         }
 
-        private static void LoadZoneColors(List<ZoneColorRule> rules, Dictionary<int, ColorChoice> byZone, Dictionary<string, ColorChoice> byContext)
-        {
-            if (rules == null) return;
-            foreach (ZoneColorRule rule in rules)
-            {
-                if (rule == null) continue;
-                ColorChoice choice = new ColorChoice { primary = rule.primary, secondary = rule.secondary };
-                if (string.IsNullOrEmpty(rule.context)) byZone[rule.zoneType] = choice;
-                else byContext[rule.context] = choice;
-            }
-        }
 
-        private static List<ZoneColorRule> ToZoneColors(Dictionary<int, ColorChoice> source)
-        {
-            List<ZoneColorRule> result = new List<ZoneColorRule>(source.Count);
-            foreach (KeyValuePair<int, ColorChoice> pair in source)
-                result.Add(new ZoneColorRule { zoneType = pair.Key, primary = pair.Value.primary, secondary = pair.Value.secondary });
-            return result;
-        }
 
         private static void LoadGroupStates(List<GroupState> states, Dictionary<string, bool> target)
         {
@@ -545,16 +501,6 @@ namespace KeepStyle
             }
         }
 
-        private static void LoadMissingGroupStates(List<GroupState> states, Dictionary<string, bool> target)
-        {
-            if (states == null) return;
-            foreach (GroupState state in states)
-            {
-                if (state == null || string.IsNullOrEmpty(state.group)) continue;
-                string group = NormalizeStyleGroup(state.group);
-                if (!target.ContainsKey(group)) target[group] = state.collapsed;
-            }
-        }
 
         private static List<GroupState> ToGroupStates(Dictionary<string, bool> source)
         {
@@ -564,80 +510,48 @@ namespace KeepStyle
             return result;
         }
 
-        private void LoadCollapsedStyleGroupsFromPrefs()
+        private void LoadPersistentData()
         {
-            string path = Path.Combine(Application.persistentDataPath, "KeepStyle", StyleGroupSettingsFileName);
+            string path = Path.Combine(SettingsFolder, GlobalSettingsFileName);
             if (File.Exists(path))
             {
-                try
-                {
-                    StyleGroupSettings fileSettings = JsonUtility.FromJson<StyleGroupSettings>(File.ReadAllText(path));
-                    if (fileSettings != null)
-                    {
-                        LoadGroupStates(fileSettings.groups, collapsedStyleGroups);
-                        hasStylePickerPosition = fileSettings.hasPickerPosition;
-                        stylePickerPosition = new Vector2(fileSettings.pickerX, fileSettings.pickerY);
-                        LoadConstructionPreferences(fileSettings);
-                    }
-                    return;
-                }
-                catch (Exception) { }
+                try { persistentData = JsonConvert.DeserializeObject<StyleGroupSettings>(File.ReadAllText(path)) ?? new StyleGroupSettings(); }
+                catch (Exception) { persistentData = new StyleGroupSettings(); }
             }
 
-            bool migratedLegacySettings = false;
-            string json = PlayerPrefs.GetString(CollapsedGroupsPrefsKey, string.Empty);
-            if (string.IsNullOrEmpty(json)) json = PlayerPrefs.GetString(LegacyCollapsedGroupsPrefsKey, string.Empty);
-            if (!string.IsNullOrEmpty(json))
-            {
-                try
-                {
-                    SaveData data = JsonUtility.FromJson<SaveData>(json);
-                    if (data != null) LoadGroupStates(data.styleGroups, collapsedStyleGroups);
-                    migratedLegacySettings = true;
-                }
-                catch (Exception) { }
-            }
-            if (migratedLegacySettings) SaveCollapsedStyleGroupsToFile();
+            if (persistentData.groups == null) persistentData.groups = new List<GroupState>();
+            LoadGroupStates(persistentData.groups, collapsedStyleGroups);
+            hasStylePickerPosition = persistentData.hasWindowPosition;
+            stylePickerPosition = new Vector2(persistentData.windowPositionX, persistentData.windowPositionY);
+            LoadConstructionPreferences(persistentData);
         }
 
-        private void SaveCollapsedStyleGroupsToFile()
+        private void SaveKeepStyleJson()
         {
-            string directory = Path.Combine(Application.persistentDataPath, "KeepStyle");
-            string path = Path.Combine(directory, StyleGroupSettingsFileName);
             try
             {
-                Directory.CreateDirectory(directory);
-                StyleGroupSettings settings = new StyleGroupSettings
-                {
-                    groups = ToGroupStates(collapsedStyleGroups),
-                    hasPickerPosition = hasStylePickerPosition,
-                    pickerX = stylePickerPosition.x,
-                    pickerY = stylePickerPosition.y,
-                    constructionStyles = ToZoneRules(constructionStyles),
-                    constructionPalettes = ToZonePaletteRules(constructionPalettes),
-                    constructionColors = ToZoneColors(constructionColorChoices)
-                };
-                foreach (KeyValuePair<string, string> pair in contextualConstructionStyles)
-                    settings.constructionStyles.Add(new ZoneStyleRule { context = pair.Key, styleId = pair.Value });
-                foreach (KeyValuePair<string, int> pair in contextualConstructionPalettes)
-                    settings.constructionPalettes.Add(new ZonePaletteRule { context = pair.Key, paletteIndex = pair.Value });
-                foreach (KeyValuePair<string, ColorChoice> pair in contextualConstructionColorChoices)
-                    settings.constructionColors.Add(new ZoneColorRule { context = pair.Key, primary = pair.Value.primary, secondary = pair.Value.secondary });
-                File.WriteAllText(path, JsonUtility.ToJson(settings));
+                if (persistentData == null) persistentData = new StyleGroupSettings();
+                persistentData.groups = ToGroupStates(collapsedStyleGroups);
+                persistentData.hasWindowPosition = hasStylePickerPosition;
+                persistentData.windowPositionX = stylePickerPosition.x;
+                persistentData.windowPositionY = stylePickerPosition.y;
+                persistentData.constructionTabs = new List<ConstructionTabState>(constructionTabStates.Values);
+                Directory.CreateDirectory(SettingsFolder);
+                File.WriteAllText(Path.Combine(SettingsFolder, GlobalSettingsFileName), JsonConvert.SerializeObject(persistentData, Formatting.Indented));
             }
-            catch (Exception) { }
+            catch (Exception ex) { WriteKeepStyleLog("Failed to save KeepStyle.json: " + ex); }
         }
 
-        private void LoadConstructionPreferencesFromFile()
+        private void LoadCityData(SaveData state)
         {
-            string path = Path.Combine(Application.persistentDataPath, "KeepStyle", StyleGroupSettingsFileName);
-            if (!File.Exists(path)) return;
-            try
-            {
-                StyleGroupSettings settings = JsonUtility.FromJson<StyleGroupSettings>(File.ReadAllText(path));
-                LoadConstructionPreferences(settings);
-            }
-            catch (Exception) { }
+            keepStyles.Clear(); pendingStyles.Clear(); lotPalettes.Clear(); lotColorChoices.Clear(); lotContexts.Clear();
+            LoadRules(state.keepStyles, keepStyles);
+            LoadRules(state.pendingStyles, pendingStyles);
+            LoadPaletteRules(state.lotPalettes, lotPalettes);
+            LoadLotColors(state.lotColors, lotColorChoices);
+            if (state.lotContexts != null)
+                foreach (LotContext rule in state.lotContexts)
+                    if (rule != null && rule.lotIndex >= 0 && !string.IsNullOrEmpty(rule.context)) lotContexts[rule.lotIndex] = rule.context;
         }
 
         private void LoadConstructionPreferences(StyleGroupSettings settings)
@@ -645,36 +559,128 @@ namespace KeepStyle
             if (settings == null) return;
             constructionStyles.Clear();
             contextualConstructionStyles.Clear();
+            contextualConstructionZoneTypes.Clear();
             constructionPalettes.Clear();
             contextualConstructionPalettes.Clear();
             constructionColorChoices.Clear();
             contextualConstructionColorChoices.Clear();
-            LoadZoneStyles(settings.constructionStyles, constructionStyles);
-            if (settings.constructionStyles != null)
-                foreach (ZoneStyleRule rule in settings.constructionStyles)
-                    if (rule != null && !string.IsNullOrEmpty(rule.context))
-                        contextualConstructionStyles[rule.context] = rule.styleId ?? string.Empty;
-            LoadZonePalettes(settings.constructionPalettes, constructionPalettes, contextualConstructionPalettes);
-            LoadZoneColors(settings.constructionColors, constructionColorChoices, contextualConstructionColorChoices);
+            constructionTabStates.Clear();
+
+            if (settings.constructionTabs != null && settings.constructionTabs.Count > 0)
+            {
+                foreach (ConstructionTabState tab in settings.constructionTabs)
+                {
+                    if (tab == null) continue;
+                    string tabId = string.IsNullOrEmpty(tab.tabId)
+                        ? GetConstructionTabId(tab.zoneType, tab.context)
+                        : tab.tabId;
+                    constructionTabStates[tabId] = new ConstructionTabState
+                    {
+                        tabId = tabId,
+                        context = tab.context,
+                        zoneType = tab.zoneType,
+                        styleChoice = tab.styleChoice ?? string.Empty,
+                        paletteIndex = tab.paletteIndex,
+                        primaryColor = tab.primaryColor,
+                        secondaryColor = tab.secondaryColor
+                    };
+                    if (string.IsNullOrEmpty(tab.context))
+                    {
+                        if (!string.IsNullOrEmpty(tab.styleChoice)) constructionStyles[tab.zoneType] = tab.styleChoice;
+                        if (tab.paletteIndex >= 0) constructionPalettes[tab.zoneType] = tab.paletteIndex;
+                        if (tab.primaryColor >= -1 && tab.secondaryColor >= -1)
+                            constructionColorChoices[tab.zoneType] = new ColorChoice { primary = tab.primaryColor, secondary = tab.secondaryColor };
+                    }
+                    else
+                    {
+                        contextualConstructionZoneTypes[tab.context] = tab.zoneType;
+                        contextualConstructionStyles[tab.context] = tab.styleChoice ?? string.Empty;
+                        if (tab.paletteIndex >= 0) contextualConstructionPalettes[tab.context] = tab.paletteIndex;
+                        if (tab.primaryColor >= -1 && tab.secondaryColor >= -1)
+                            contextualConstructionColorChoices[tab.context] = new ColorChoice { primary = tab.primaryColor, secondary = tab.secondaryColor };
+                    }
+                }
+                return;
+            }
+
+        }
+
+
+        private static string GetConstructionTabId(int zoneType, string context)
+        {
+            return zoneType.ToString(CultureInfo.InvariantCulture) + "|" + (context ?? "zone-default");
+        }
+
+        private void StoreConstructionTabState(int zoneType, string context, string styleChoice, int paletteIndex, ColorChoice colors)
+        {
+            string id = GetConstructionTabId(zoneType, context);
+            constructionTabStates[id] = new ConstructionTabState
+            {
+                tabId = id,
+                context = context,
+                zoneType = zoneType,
+                styleChoice = styleChoice ?? string.Empty,
+                paletteIndex = paletteIndex,
+                primaryColor = colors == null ? -1 : colors.primary,
+                secondaryColor = colors == null ? -1 : colors.secondary
+            };
+        }
+
+
+
+
+
+        private void RememberConstructionTab(LotDesigner designer, int paletteIndex, ColorChoice colors)
+        {
+            if (designer == null) return;
+            int zoneType = ZoneType(designer.selectedRCI);
+            string context = ConstructionContext(designer);
+            string styleChoice = GetConstructionStyle(designer.selectedRCI) ?? string.Empty;
+            if (string.IsNullOrEmpty(context))
+            {
+                if (styleChoice.Length > 0) constructionStyles[zoneType] = styleChoice;
+                else constructionStyles.Remove(zoneType);
+                if (paletteIndex >= 0) constructionPalettes[zoneType] = paletteIndex;
+                constructionColorChoices[zoneType] = CopyColorChoice(colors);
+            }
+            else
+            {
+                contextualConstructionZoneTypes[context] = zoneType;
+                contextualConstructionStyles[context] = styleChoice;
+                if (paletteIndex >= 0) contextualConstructionPalettes[context] = paletteIndex;
+                contextualConstructionColorChoices[context] = CopyColorChoice(colors);
+            }
+            StoreConstructionTabState(zoneType, context, styleChoice, paletteIndex, colors);
+            SaveKeepStyleJson();
         }
 
         private void OnLotBuilt(LotUnit lot)
         {
             if (lot == null) return;
             int lotIndex = lot.data.lotIndex;
-            if (lot.data.colors != null && lot.data.colors.Length > 0)
-                lotPalettes[lotIndex] = lot.data.colors[0].Item1;
+            if (!lotPalettes.ContainsKey(lotIndex))
+            {
+                if (lotContexts.TryGetValue(lotIndex, out string lotContext) && contextualConstructionPalettes.TryGetValue(lotContext, out int contextualPalette))
+                    lotPalettes[lotIndex] = contextualPalette;
+                else if (constructionPalettes.TryGetValue(ZoneType(lot.rci), out int zonePalette))
+                    lotPalettes[lotIndex] = zonePalette;
+            }
             if (lotContexts.TryGetValue(lotIndex, out string context) && contextualConstructionColorChoices.TryGetValue(context, out ColorChoice contextualColors))
                 lotColorChoices[lotIndex] = CopyColorChoice(contextualColors);
             else if (constructionColorChoices.TryGetValue(ZoneType(lot.rci), out ColorChoice zoneColors))
                 lotColorChoices[lotIndex] = CopyColorChoice(zoneColors);
-            if (!pendingStyles.TryGetValue(lotIndex, out string pendingStyle)) return;
+            if (!pendingStyles.TryGetValue(lotIndex, out string pendingStyle))
+            {
+                SaveKeepStyleJson();
+                return;
+            }
 
             pendingStyles.Remove(lotIndex);
             if (TryGetCurrentStyleId(lot, out string actualStyle) && ChoiceMatchesStyle(pendingStyle, lot, actualStyle))
                 keepStyles[lotIndex] = pendingStyle;
             else
                 keepStyles.Remove(lotIndex);
+            SaveKeepStyleJson();
         }
 
         private void OnLotRemoved(LotUnit lot)
@@ -687,6 +693,7 @@ namespace KeepStyle
             lotContexts.Remove(lotIndex);
             lotPalettes.Remove(lotIndex);
             lotColorChoices.Remove(lotIndex);
+            SaveKeepStyleJson();
         }
 
         public void RemoveLotRules(LotUnit lot, bool keepForRedesign)
@@ -708,6 +715,7 @@ namespace KeepStyle
             pendingStyles.Remove(lot.data.lotIndex);
             lotContexts.Remove(lot.data.lotIndex);
             appliedConstructionRevisions.Remove(lot);
+            SaveKeepStyleJson();
         }
 
         public bool IsConstructionMenuActive(LotDesigner designer)
@@ -793,17 +801,38 @@ namespace KeepStyle
         public void SetConstructionStyle(RCI zone, string styleId)
         {
             int zoneType = ZoneType(zone);
-            if (string.Equals(GetConstructionStyle(zone), styleId, StringComparison.Ordinal)) return;
             LotDesigner designer = LotTool._ == null ? null : LotTool._.lotDesigner;
             string context = designer != null && designer.selectedRCI == zone ? ConstructionContext(designer) : null;
+            string currentStyleId = GetConstructionStyle(zone);
+            bool choiceChanged = !string.Equals(currentStyleId, styleId, StringComparison.Ordinal);
             if (context != null)
             {
+                string normalizedStyleId = styleId ?? string.Empty;
+                if (contextualConstructionStyles.TryGetValue(context, out string stored) &&
+                    string.Equals(stored, normalizedStyleId, StringComparison.Ordinal)) return;
+                contextualConstructionZoneTypes[context] = zoneType;
                 contextualConstructionStyles[context] = styleId ?? string.Empty;
             }
-            else if (string.IsNullOrEmpty(styleId)) constructionStyles.Remove(zoneType);
-            else constructionStyles[zoneType] = styleId;
-            constructionRevision++;
-            SaveCollapsedStyleGroupsToFile();
+            else
+            {
+                bool hasStored = constructionStyles.TryGetValue(zoneType, out string stored);
+                if (string.IsNullOrEmpty(styleId))
+                {
+                    if (!hasStored) return;
+                    constructionStyles.Remove(zoneType);
+                }
+                else
+                {
+                    if (hasStored && string.Equals(stored, styleId, StringComparison.Ordinal)) return;
+                    constructionStyles[zoneType] = styleId;
+                }
+            }
+            if (choiceChanged) constructionRevision++;
+            if (designer != null)
+                StoreConstructionTabState(zoneType, context, styleId ?? string.Empty,
+                    GetConstructionPalette(designer, designer.colorDropdown == null ? 0 : designer.colorDropdown.value),
+                    GetConstructionColors(designer));
+            SaveKeepStyleJson();
         }
 
         private int GetConstructionPalette(LotDesigner designer, int fallback)
@@ -830,9 +859,16 @@ namespace KeepStyle
             if (designer == null) return;
             string context = ConstructionContext(designer);
             ColorChoice choice = new ColorChoice { primary = primary, secondary = secondary };
-            if (!string.IsNullOrEmpty(context)) contextualConstructionColorChoices[context] = choice;
+            if (!string.IsNullOrEmpty(context))
+            {
+                contextualConstructionZoneTypes[context] = ZoneType(designer.selectedRCI);
+                contextualConstructionColorChoices[context] = choice;
+            }
             else constructionColorChoices[ZoneType(designer.selectedRCI)] = choice;
-            SaveCollapsedStyleGroupsToFile();
+            StoreConstructionTabState(ZoneType(designer.selectedRCI), context,
+                GetConstructionStyle(designer.selectedRCI) ?? string.Empty,
+                GetConstructionPalette(designer, designer.colorDropdown == null ? 0 : designer.colorDropdown.value), choice);
+            SaveKeepStyleJson();
         }
 
         private void SetLotColors(LotUnit lot, int primary, int secondary)
@@ -915,15 +951,22 @@ namespace KeepStyle
         {
             if (designer == null || paletteIndex < 0) return;
             string context = ConstructionContext(designer);
-            if (!string.IsNullOrEmpty(context)) contextualConstructionPalettes[context] = paletteIndex;
+            if (!string.IsNullOrEmpty(context))
+            {
+                contextualConstructionZoneTypes[context] = ZoneType(designer.selectedRCI);
+                contextualConstructionPalettes[context] = paletteIndex;
+            }
             else constructionPalettes[ZoneType(designer.selectedRCI)] = paletteIndex;
-            SaveCollapsedStyleGroupsToFile();
+            StoreConstructionTabState(ZoneType(designer.selectedRCI), context,
+                GetConstructionStyle(designer.selectedRCI) ?? string.Empty, paletteIndex, GetConstructionColors(designer));
+            SaveKeepStyleJson();
         }
 
         private void SetLotPalette(LotUnit lot, int paletteIndex)
         {
             if (lot?.data == null || lot.data.lotIndex < 0 || paletteIndex < 0) return;
             lotPalettes[lot.data.lotIndex] = paletteIndex;
+            SaveKeepStyleJson();
         }
 
         private void CaptureConstructionPalette(LotDesigner designer)
@@ -1014,6 +1057,7 @@ namespace KeepStyle
             catch (Exception) { return; }
 
             int zoneType = ZoneType(designer.selectedRCI);
+            string context = ConstructionContext(designer);
             if (ui.family != family)
             {
                 ui.family = family;
@@ -1022,6 +1066,12 @@ namespace KeepStyle
 
             string selectedStyleId = GetConstructionStyle(designer.selectedRCI);
             ui.zoneType = zoneType;
+            if (!string.Equals(ui.lastSavedContext, context, StringComparison.Ordinal))
+            {
+                ui.lastSavedContext = context;
+                int palette = designer.colorDropdown == null ? GetConstructionPalette(designer, 0) : designer.colorDropdown.value;
+                RememberConstructionTab(designer, palette, GetConstructionColors(designer));
+            }
 
             UpdateConstructionLayout(designer, ui);
             if (!string.Equals(ui.displayedChoice, selectedStyleId, StringComparison.Ordinal))
@@ -1309,6 +1359,7 @@ namespace KeepStyle
             ColorChoice selectedColors = GetConstructionColors(designer);
             SetConstructionPalette(designer, selectedPalette);
             SyncConstructionPalette(designer, selectedPalette);
+            RememberConstructionTab(designer, selectedPalette, selectedColors);
             OpenStylePicker("Building style", options, option =>
             {
                 SetConstructionPalette(designer, selectedPalette);
@@ -1348,6 +1399,8 @@ namespace KeepStyle
             SetLotPalette(lot, selectedPalette);
             SyncCensusPalette(census, selectedPalette);
             ColorChoice displayedColors = GetColorsFromLot(lot, selectedPalette);
+            SetLotColors(lot, displayedColors.primary, displayedColors.secondary);
+            SaveKeepStyleJson();
             StyleChoice openingChoice = DecodeChoice(currentChoice);
             OpenStylePicker("Lot style", options, option =>
             {
@@ -1365,6 +1418,7 @@ namespace KeepStyle
                         {
                             keepStyles[lot.data.lotIndex] = EncodeChoice(currentInGroup.id, option.group, true);
                             SetLotPalette(lot, selectedPalette);
+                            SaveKeepStyleJson();
                             RefreshCensusUI(census);
                             return;
                         }
@@ -1386,6 +1440,7 @@ namespace KeepStyle
                 if (option.entireGroup || keepStyles.ContainsKey(lot.data.lotIndex))
                     keepStyles[lot.data.lotIndex] = EncodeChoice(selectedId, selected.group, option.entireGroup);
                 SetLotPalette(lot, selectedPalette);
+                SaveKeepStyleJson();
                 RefreshCensusUI(census);
             }, DecodeChoice(currentChoice), selectedPalette, palette =>
             {
@@ -1413,6 +1468,7 @@ namespace KeepStyle
                     lot.data.buildingSetID = id;
                     keepStyles[lot.data.lotIndex] = EncodeChoice(id, openingChoice.group, true);
                     World._.StartCoroutine(census.RebuildBuildingMesh(lot));
+                    SaveKeepStyleJson();
                     RefreshCensusUI(census);
                 });
         }
@@ -1453,7 +1509,8 @@ namespace KeepStyle
             });
             picker.window = window.gameObject;
             picker.availableWidth = windowWidth - 96;
-            if (hasStylePickerPosition) window.anchoredPosition = stylePickerPosition;
+            if (hasStylePickerPosition && screen != null)
+                window.anchoredPosition = new Vector2(stylePickerPosition.x * screen.rect.width, stylePickerPosition.y * screen.rect.height);
             stylePicker = picker;
             bool addedGroupDefaults = false;
             foreach (StyleOption option in options)
@@ -1481,7 +1538,7 @@ namespace KeepStyle
                     addedGroupDefaults = true;
                 }
             }
-            if (addedGroupDefaults) SaveCollapsedStyleGroupsToFile();
+            if (addedGroupDefaults) SaveKeepStyleJson();
             bool hasDefault = options.Exists(option => option.id == null && !option.entireGroup);
             float toolbarOffset = 0;
             if (hasDefault)
@@ -1511,9 +1568,11 @@ namespace KeepStyle
         private void CaptureStylePickerPosition(RectTransform window)
         {
             if (window == null) return;
-            stylePickerPosition = window.anchoredPosition;
+            RectTransform screen = SGModUIResources._ == null ? null : SGModUIResources._.parent;
+            if (screen == null || screen.rect.width <= 0 || screen.rect.height <= 0) return;
+            stylePickerPosition = new Vector2(window.anchoredPosition.x / screen.rect.width, window.anchoredPosition.y / screen.rect.height);
             hasStylePickerPosition = true;
-            SaveCollapsedStyleGroupsToFile();
+            SaveKeepStyleJson();
         }
 
         private void CreateStylePickerPalette(StylePicker picker, RectTransform content)
@@ -1533,6 +1592,7 @@ namespace KeepStyle
                     picker.paletteChanged?.Invoke(selected);
                     UpdatePaletteColorSliders(picker);
                     picker.colorsChanged?.Invoke(picker.primaryColor, picker.secondaryColor, true);
+                    RebuildStylePicker(picker);
                 });
             picker.paletteDropdown.name = "Keep Style Palette Selector";
             RectTransform dropdownRect = picker.paletteDropdown.transform as RectTransform;
@@ -1950,7 +2010,7 @@ namespace KeepStyle
                 picker.collapsed[option.group] = collapsed;
                 collapsedStyleGroups[option.group] = collapsed;
             }
-            SaveCollapsedStyleGroupsToFile();
+            SaveKeepStyleJson();
             RebuildStylePicker(picker);
         }
 
@@ -1978,7 +2038,7 @@ namespace KeepStyle
                 {
                     picker.collapsed[group] = !collapsed;
                     collapsedStyleGroups[group] = !collapsed;
-                    SaveCollapsedStyleGroupsToFile();
+                    SaveKeepStyleJson();
                     RebuildStylePicker(picker);
                 };
                 CreateGroupHeader(groupRow);
@@ -2301,19 +2361,24 @@ namespace KeepStyle
             }
 
             string version = StyleModVersion(option.id);
-            string key = SGModBuilding.FamilyKey(family) + "|" + option.id + "|" + version;
+            string key = SGModBuilding.FamilyKey(family) + "|" + option.id + "|" + version + "|palette:0|" + PreviewCacheVersion;
             if (stylePreviewCache.TryGetValue(key, out Sprite cached) && cached != null)
             {
                 ready(cached);
                 return;
             }
 
-            string settingsRoot = string.IsNullOrEmpty(SettingsFolder)
-                ? Path.Combine(Application.persistentDataPath, "KeepStyle")
-                : SettingsFolder;
-            string folder = Path.Combine(settingsRoot, "style-previews");
+            string folder = Path.Combine(SettingsFolder, "style-previews");
             string path = Path.Combine(folder, Uri.EscapeDataString(key) + ".png");
-            if (File.Exists(path))
+            bool builtin = option.index >= 0 && family.lod0Sets != null && option.index < family.lod0Sets.Length &&
+                family.lod0Sets[option.index] != null && string.IsNullOrEmpty(family.lod0Sets[option.index].contentID);
+            bool diagnose = builtin ? previewDiagnosticsBuiltIn < 3 : previewDiagnosticsModded < 3;
+            if (diagnose)
+            {
+                if (builtin) previewDiagnosticsBuiltIn++;
+                else previewDiagnosticsModded++;
+            }
+            if (!diagnose && File.Exists(path))
             {
                 try
                 {
@@ -2342,7 +2407,7 @@ namespace KeepStyle
             }
 
             stylePreviewCallbacks[key] = new List<Action<Sprite>> { ready };
-            stylePreviewQueue.Enqueue(new StylePreviewRequest { key = key, path = path, family = family, index = option.index });
+            stylePreviewQueue.Enqueue(new StylePreviewRequest { key = key, path = path, family = family, index = option.index, diagnose = diagnose });
             if (!stylePreviewQueueRunning)
             {
                 stylePreviewQueueRunning = true;
@@ -2362,7 +2427,7 @@ namespace KeepStyle
                     SGModItem item = new SGModItem { name = "Keep Style Preview", category = "building" };
                     item.Set("family", SGModBuilding.FamilyKey(request.family));
                     item.Set("template", request.index.ToString(CultureInfo.InvariantCulture));
-                    if (!new SGModBuildingCategory().Preview(item, Mod, out preview, out string error))
+                    if (!new SGModBuildingCategory().Preview(item, Mod, out preview, out _))
                         preview = null;
                 }
                 catch (Exception)
@@ -2372,16 +2437,81 @@ namespace KeepStyle
 
                 if (preview != null)
                 {
-                    if (preview.mesh != null && preview.material != null)
+                    Material coloredMaterial = null;
+                    Material coloredGlass = null;
+                    Texture2D tintedAlbedo = null;
+                    try
                     {
-                        UIPreviewGenerator generator = UIPreviewGenerator._;
-                        if (generator != null)
+                        Material buildingMaterial = request.family?.lod0Sets != null && request.index >= 0 && request.index < request.family.lod0Sets.Length
+                            ? request.family.lod0Sets[request.index]?.material : null;
+                        Material previewSourceMaterial = preview.material != null ? preview.material : buildingMaterial;
+                        if (preview.mesh != null && previewSourceMaterial != null)
                         {
-                            yield return generator.CapturePreviewCoroutine(preview.mesh, preview.material, 256, 3f, captured => sprite = captured,
-                                preview.rotationY, 0f, null, preview.glass, 0f);
+                            coloredMaterial = new Material(previewSourceMaterial);
+                            PreviewDaylightRenderPatch.diagnosticKey = request.diagnose ? request.key : null;
+                            if (request.diagnose)
+                            {
+                                Texture tint = coloredMaterial.HasProperty("_TintMask") ? coloredMaterial.GetTexture("_TintMask") : null;
+                                WriteKeepStyleLog("[preview diagnostic] source=" + request.key + " material=" + coloredMaterial.name +
+                                    " shader=" + (coloredMaterial.shader == null ? "null" : coloredMaterial.shader.name) +
+                                    " tint=" + (tint == null ? "none" : tint.name) + " b=" + coloredMaterial.HasProperty("_BColor") +
+                                    " r=" + coloredMaterial.HasProperty("_RColor") + " vertices=" + preview.mesh.vertexCount +
+                                    " meshColors=" + preview.mesh.colors32.Length +
+                                    " buildingMaterial=" + (buildingMaterial == null ? "null" : buildingMaterial.name + "/" +
+                                        (buildingMaterial.shader == null ? "null" : buildingMaterial.shader.name)));
+                            }
+                            if (ColorManager._?.wallColorSets != null && ColorManager._.wallColorSets.Length > 0)
+                            {
+                                ColorSet firstPalette = ColorManager._.wallColorSets[0];
+                                if (firstPalette?.colorSet != null && firstPalette.colorSet.Length > 0)
+                                {
+                                    (Color primary, Color secondary) = ChooseRandomPreviewColors(firstPalette);
+                                    Color rawPrimary = primary;
+                                    Color rawSecondary = secondary;
+                                    primary = ColorManager.EstatatizeWallColor(primary, request.family.estate, false);
+                                    secondary = ColorManager.EstatatizeWallColor(secondary, request.family.estate, false);
+                                    tintedAlbedo = BuildTintedPreviewAlbedo(buildingMaterial, primary, secondary);
+                                    if (tintedAlbedo != null && coloredMaterial.HasProperty("_AlbedoMap"))
+                                        coloredMaterial.SetTexture("_AlbedoMap", tintedAlbedo);
+                                    ApplyFacadePreviewColors(coloredMaterial, primary, secondary);
+                                    PreviewDaylightRenderPatch.SetBuildingColors(primary, secondary);
+                                    if (request.diagnose)
+                                        WriteKeepStyleLog("[preview colors] source=" + request.key +
+                                            " estate=" + request.family.estate +
+                                            " rawPrimary=" + rawPrimary + " rawSecondary=" + rawSecondary +
+                                            " appliedPrimary=" + primary + " appliedSecondary=" + secondary +
+                                            " sourceMaterial=" + coloredMaterial.name + "/" +
+                                            (coloredMaterial.shader == null ? "null" : coloredMaterial.shader.name) +
+                                            " colorProperties=" + coloredMaterial.HasProperty("_BColor") + "," +
+                                                coloredMaterial.HasProperty("_RColor") + "," + coloredMaterial.HasProperty("_BaseColor") + "," +
+                                                coloredMaterial.HasProperty("_Color") + " tintBaked=" + (tintedAlbedo != null));
+                                }
+                            }
+                            else if (request.diagnose) WriteKeepStyleLog("[preview diagnostic] palette unavailable: " + request.key);
+                            if (preview.glass != null) coloredGlass = new Material(preview.glass);
+
+                            UIPreviewGenerator generator = UIPreviewGenerator._;
+                            if (generator != null)
+                            {
+                                try
+                                {
+                                    yield return generator.CapturePreviewCoroutine(preview.mesh, coloredMaterial, 256, 3f, captured => sprite = captured,
+                                        preview.rotationY, 0f, null, coloredGlass, 0f);
+                                }
+                                finally { PreviewDaylightRenderPatch.ClearBuildingColors(); }
+                            }
+                            else PreviewDaylightRenderPatch.ClearBuildingColors();
                         }
                     }
-                    preview.Dispose();
+                    finally
+                    {
+                        PreviewDaylightRenderPatch.ClearBuildingColors();
+                        PreviewDaylightRenderPatch.diagnosticKey = null;
+                        if (coloredMaterial != null) UnityEngine.Object.Destroy(coloredMaterial);
+                        if (coloredGlass != null) UnityEngine.Object.Destroy(coloredGlass);
+                        if (tintedAlbedo != null) UnityEngine.Object.Destroy(tintedAlbedo);
+                        preview.Dispose();
+                    }
                 }
 
                 if (sprite != null)
@@ -2394,10 +2524,144 @@ namespace KeepStyle
                     }
                     catch (Exception) { }
                 }
+                if (request.diagnose) WriteKeepStyleLog("[preview diagnostic] captured=" + (sprite != null) + " " + request.key);
                 CompleteStylePreview(request.key, sprite);
                 yield return null;
             }
             stylePreviewQueueRunning = false;
+        }
+
+        private static (Color primary, Color secondary) ChooseRandomPreviewColors(ColorSet palette)
+        {
+            if (palette?.colorSet == null || palette.colorSet.Length == 0) return (Color.white, Color.white);
+            List<int> choices = new List<int>();
+            for (int i = 0; i < palette.colorSet.Length; i++)
+                if (!IsWhitePreviewColor(palette.colorSet[i])) choices.Add(i);
+            if (choices.Count == 0)
+                for (int i = 0; i < palette.colorSet.Length; i++) choices.Add(i);
+
+            int primary = choices[UnityEngine.Random.Range(0, choices.Count)];
+            int secondary = primary;
+            List<int> contrastingColors = new List<int>();
+            Color primaryColor = palette.colorSet[primary];
+            foreach (int i in choices)
+            {
+                if (i == primary) continue;
+                Color candidate = palette.colorSet[i];
+                float dr = candidate.r - primaryColor.r;
+                float dg = candidate.g - primaryColor.g;
+                float db = candidate.b - primaryColor.b;
+                if (dr * dr + dg * dg + db * db >= 0.12f) contrastingColors.Add(i);
+            }
+            if (contrastingColors.Count > 0)
+                secondary = contrastingColors[UnityEngine.Random.Range(0, contrastingColors.Count)];
+            else if (choices.Count > 1)
+            {
+                int offset = UnityEngine.Random.Range(0, choices.Count - 1);
+                secondary = choices[offset >= choices.IndexOf(primary) ? offset + 1 : offset];
+            }
+
+            return (palette.colorSet[primary], palette.colorSet[secondary]);
+        }
+
+        private static bool IsWhitePreviewColor(Color color)
+        {
+            Color.RGBToHSV(color, out _, out float saturation, out float value);
+            return value >= .88f && saturation <= .18f;
+        }
+
+        private static void ApplyFacadePreviewColors(Material material, Color primary, Color secondary)
+        {
+            if (material == null) return;
+            material.SetColor("_BColor", primary);
+            material.SetColor("_RColor", secondary);
+            if (material.HasProperty("_GColor")) material.SetColor("_GColor", Color.white);
+        }
+
+        private static Texture2D BuildTintedPreviewAlbedo(Material buildingMaterial, Color primary, Color secondary)
+        {
+            if (buildingMaterial == null || !buildingMaterial.HasProperty("_BaseColorMap") || !buildingMaterial.HasProperty("_TintMask"))
+                return null;
+            Texture albedoSource = buildingMaterial.GetTexture("_BaseColorMap");
+            Texture maskSource = buildingMaterial.GetTexture("_TintMask");
+            if (albedoSource == null || maskSource == null) return null;
+
+            Texture2D albedo = null;
+            Texture2D mask = null;
+            try
+            {
+                float scale = Mathf.Min(1f, 512f / Mathf.Max(albedoSource.width, albedoSource.height));
+                int width = Mathf.Max(1, Mathf.RoundToInt(albedoSource.width * scale));
+                int height = Mathf.Max(1, Mathf.RoundToInt(albedoSource.height * scale));
+                albedo = ReadPreviewTexture(albedoSource, width, height);
+                mask = ReadPreviewTexture(maskSource, width, height);
+                if (albedo == null || mask == null) return null;
+
+                Color[] basePixels = albedo.GetPixels();
+                Color[] maskPixels = mask.GetPixels();
+                Color[] result = new Color[basePixels.Length];
+                for (int y = 0; y < albedo.height; y++)
+                for (int x = 0; x < albedo.width; x++)
+                {
+                    int sourceIndex = y * albedo.width + x;
+                    int maskX = Mathf.Min(mask.width - 1, x * mask.width / albedo.width);
+                    int maskY = Mathf.Min(mask.height - 1, y * mask.height / albedo.height);
+                    Color channels = maskPixels[maskY * mask.width + maskX];
+                    Color pixel = basePixels[sourceIndex];
+                    pixel = Color.Lerp(pixel, secondary, channels.r);
+                    pixel = Color.Lerp(pixel, Color.white, channels.g);
+                    pixel = Color.Lerp(pixel, primary, channels.b);
+                    result[sourceIndex] = pixel;
+                }
+
+                Texture2D tinted = new Texture2D(albedo.width, albedo.height, TextureFormat.RGBA32, false, false)
+                {
+                    name = "Keep Style tinted preview albedo",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = albedo.filterMode,
+                    wrapMode = albedo.wrapMode
+                };
+                tinted.SetPixels(result);
+                tinted.Apply(false, false);
+                return tinted;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            finally
+            {
+                if (albedo != null) UnityEngine.Object.Destroy(albedo);
+                if (mask != null) UnityEngine.Object.Destroy(mask);
+            }
+        }
+
+        private static Texture2D ReadPreviewTexture(Texture source, int width, int height)
+        {
+            if (source == null || source.width <= 0 || source.height <= 0 || width <= 0 || height <= 0) return null;
+            RenderTexture renderTexture = null;
+            RenderTexture previous = RenderTexture.active;
+            Texture2D readable = null;
+            try
+            {
+                renderTexture = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
+                Graphics.Blit(source, renderTexture);
+                RenderTexture.active = renderTexture;
+                readable = new Texture2D(width, height, TextureFormat.RGBA32, false, false);
+                readable.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+                readable.Apply(false, false);
+                return readable;
+            }
+            catch (Exception)
+            {
+                if (readable != null) UnityEngine.Object.Destroy(readable);
+                return null;
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                if (renderTexture != null) RenderTexture.ReleaseTemporary(renderTexture);
+            }
         }
 
         private void CompleteStylePreview(string key, Sprite sprite)
@@ -2464,10 +2728,12 @@ namespace KeepStyle
             if (!value)
             {
                 keepStyles.Remove(lot.data.lotIndex);
+                SaveKeepStyleJson();
                 return;
             }
 
             if (TryGetCurrentStyleId(lot, out string styleId)) keepStyles[lot.data.lotIndex] = ChoiceForStyle(lot, styleId);
+            SaveKeepStyleJson();
         }
 
         public void RefreshCensusUI(Census census)
@@ -2518,6 +2784,7 @@ namespace KeepStyle
             LotUnit lot = GetCurrentLot(census);
             if (lot == null || !keepStyles.ContainsKey(lot.data.lotIndex)) return;
             if (TryGetCurrentStyleId(lot, out string styleId)) keepStyles[lot.data.lotIndex] = ChoiceForStyle(lot, styleId);
+            SaveKeepStyleJson();
         }
 
         public void RefreshAppliedRevision(LotUnit lot)
@@ -3329,6 +3596,256 @@ namespace KeepStyle
             private static void Prefix(LotUnit lu)
             {
                 Instance?.RemoveProvisionalRule(lu);
+            }
+        }
+
+        private sealed class PreviewSunState
+        {
+            public Sun sun;
+            public float hour;
+            public object directionalData;
+            public PropertyInfo directionalIntensityProperty;
+            public float directionalIntensity;
+            public bool hasDirectionalIntensity;
+            public bool restored;
+            public readonly List<PreviewRendererState> renderers = new List<PreviewRendererState>();
+        }
+
+        private sealed class PreviewRendererState
+        {
+            public Renderer renderer;
+            public MaterialPropertyBlock propertyBlock;
+        }
+
+        [HarmonyPatch]
+        private static class PreviewDaylightRenderPatch
+        {
+            private static readonly FieldInfo StageCameraField = AccessTools.Field(typeof(UIPreviewGenerator), "stageCamera");
+            private static readonly FieldInfo StageObjectField = AccessTools.Field(typeof(UIPreviewGenerator), "stageObject");
+            private static readonly FieldInfo DirectionalDataField = AccessTools.Field(typeof(Sun), "directionalData");
+            private static readonly MethodInfo SunUpdate = AccessTools.Method(typeof(Sun), "Update");
+            private static readonly MethodInfo CameraRender = AccessTools.Method(typeof(Camera), nameof(Camera.Render), Type.EmptyTypes);
+            private static readonly MethodInfo BeginMethod = AccessTools.Method(typeof(PreviewDaylightRenderPatch), nameof(BeginPreviewRender));
+            private static readonly MethodInfo EndMethod = AccessTools.Method(typeof(PreviewDaylightRenderPatch), nameof(EndPreviewRender));
+            private static PreviewSunState activeState;
+            private static bool hasBuildingColors;
+            private static Color primaryBuildingColor;
+            private static Color secondaryBuildingColor;
+            private static bool backdropSearchDone;
+            private static Mesh previewBackdropSphere;
+            private const float PreviewSunIntensityScale = 0.35f;
+            private const float PreviewCameraZoom = 1.5f;
+            private const float PreviewCameraElevationDegrees = 8f;
+            private const float PreviewCameraTargetRightShift = -0.4f;
+            public static string diagnosticKey;
+
+            public static void SetBuildingColors(Color primary, Color secondary)
+            {
+                primaryBuildingColor = primary;
+                secondaryBuildingColor = secondary;
+                hasBuildingColors = true;
+            }
+
+            public static void ClearBuildingColors()
+            {
+                hasBuildingColors = false;
+            }
+
+            private static MethodBase TargetMethod()
+            {
+                foreach (Type nested in typeof(UIPreviewGenerator).GetNestedTypes(BindingFlags.NonPublic | BindingFlags.Public))
+                    if (nested.Name.StartsWith("<CapturePreviewCoroutine>", StringComparison.Ordinal))
+                        return AccessTools.Method(nested, "MoveNext");
+                return null;
+            }
+
+            private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+            {
+                foreach (CodeInstruction instruction in instructions)
+                {
+                    if (CameraRender == null || !instruction.Calls(CameraRender))
+                    {
+                        yield return instruction;
+                        continue;
+                    }
+
+                    yield return new CodeInstruction(OpCodes.Dup);
+                    yield return new CodeInstruction(OpCodes.Call, BeginMethod);
+                    yield return instruction;
+                    yield return new CodeInstruction(OpCodes.Call, EndMethod);
+                }
+            }
+
+            private static void BeginPreviewRender(Camera camera)
+            {
+                if (activeState != null || camera == null || StageCameraField == null)
+                    return;
+                UIPreviewGenerator generator = UIPreviewGenerator._;
+                if (generator == null ||
+                    !ReferenceEquals(StageCameraField.GetValue(generator), camera))
+                    return;
+
+                if (hasBuildingColors) ReplaceCubeBackdrop(generator);
+
+                PreviewSunState state = new PreviewSunState();
+                activeState = state;
+                try
+                {
+                    if (hasBuildingColors)
+                    {
+                        GameObject previewObject = GameObject.Find("Temp_Preview_Mesh");
+                        Renderer renderer = previewObject == null ? null : previewObject.GetComponent<Renderer>();
+                        if (diagnosticKey != null)
+                            KeepStyleMod.WriteKeepStyleLog("[preview diagnostic] render=" + diagnosticKey + " renderer=" + (renderer != null) +
+                                " primary=" + primaryBuildingColor + " secondary=" + secondaryBuildingColor +
+                                " sun=" + (Sun._ != null) + " hour=" + (Sun._ == null ? -1f : Sun._.hour));
+                        if (renderer != null)
+                        {
+                            Vector3 buildingCenter = renderer.bounds.center;
+                            Vector3 cameraOffset = camera.transform.position - buildingCenter;
+                            float cameraDistanceBefore = cameraOffset.magnitude;
+                            Vector3 horizontalDirection = new Vector3(cameraOffset.x, 0f, cameraOffset.z).normalized;
+                            if (horizontalDirection.sqrMagnitude < 0.001f) horizontalDirection = Vector3.back;
+                            Vector3 cameraRight = camera.transform.right;
+                            Bounds bounds = renderer.bounds;
+                            float screenHalfWidth = Mathf.Abs(cameraRight.x) * bounds.extents.x +
+                                Mathf.Abs(cameraRight.y) * bounds.extents.y + Mathf.Abs(cameraRight.z) * bounds.extents.z;
+                            Vector3 target = buildingCenter + cameraRight * (screenHalfWidth * PreviewCameraTargetRightShift);
+                            float cameraDistanceAfter = cameraDistanceBefore / PreviewCameraZoom;
+                            float elevation = PreviewCameraElevationDegrees * Mathf.Deg2Rad;
+                            Vector3 newOffset = horizontalDirection * (cameraDistanceAfter * Mathf.Cos(elevation)) +
+                                Vector3.up * (cameraDistanceAfter * Mathf.Sin(elevation));
+                            camera.transform.SetPositionAndRotation(target + newOffset, Quaternion.LookRotation(-newOffset, Vector3.up));
+                            if (diagnosticKey != null)
+                                KeepStyleMod.WriteKeepStyleLog("[preview camera] source=" + diagnosticKey +
+                                    " distance=" + cameraDistanceBefore + "->" + cameraDistanceAfter +
+                                    " zoom=" + PreviewCameraZoom + " elevation=" + PreviewCameraElevationDegrees +
+                                    " targetRightShift=" + PreviewCameraTargetRightShift);
+                            MaterialPropertyBlock previous = new MaterialPropertyBlock();
+                            renderer.GetPropertyBlock(previous);
+                            state.renderers.Add(new PreviewRendererState { renderer = renderer, propertyBlock = previous });
+                            MaterialPropertyBlock colors = new MaterialPropertyBlock();
+                            colors.SetColor("_BColor", primaryBuildingColor);
+                            colors.SetColor("_RColor", secondaryBuildingColor);
+                            colors.SetColor("_GColor", Color.white);
+                            renderer.SetPropertyBlock(colors);
+                        }
+                    }
+
+                    Sun sun = Sun._;
+                    if (sun != null && SunUpdate != null)
+                    {
+                        state.sun = sun;
+                        state.hour = sun.hour;
+                        state.directionalData = DirectionalDataField == null ? null : DirectionalDataField.GetValue(sun);
+                        if (state.directionalData != null)
+                        {
+                            state.directionalIntensityProperty = AccessTools.Property(state.directionalData.GetType(), "intensity");
+                            if (state.directionalIntensityProperty != null && state.directionalIntensityProperty.CanRead &&
+                                state.directionalIntensityProperty.GetValue(state.directionalData, null) is float intensity)
+                            {
+                                state.directionalIntensity = intensity;
+                                state.hasDirectionalIntensity = true;
+                            }
+                        }
+                        sun.hour = 12f;
+                        SunUpdate.Invoke(sun, null);
+                        if (state.hasDirectionalIntensity && state.directionalIntensityProperty.CanWrite)
+                            state.directionalIntensityProperty.SetValue(state.directionalData, state.directionalIntensity * PreviewSunIntensityScale, null);
+                        if (diagnosticKey != null)
+                            KeepStyleMod.WriteKeepStyleLog("[preview lighting] source=" + diagnosticKey +
+                                " sunIntensity=" + (state.hasDirectionalIntensity ? state.directionalIntensity.ToString(CultureInfo.InvariantCulture) : "unavailable") +
+                                "->" + (state.hasDirectionalIntensity ? (state.directionalIntensity * PreviewSunIntensityScale).ToString(CultureInfo.InvariantCulture) : "unavailable") +
+                                " scale=" + PreviewSunIntensityScale);
+                    }
+                }
+                catch (Exception)
+                {
+                    RestoreSun();
+                }
+            }
+
+            private static void ReplaceCubeBackdrop(UIPreviewGenerator generator)
+            {
+                if (backdropSearchDone || generator == null || StageObjectField == null) return;
+                GameObject stage = StageObjectField.GetValue(generator) as GameObject;
+                if (stage == null) return;
+
+                MeshFilter backdrop = null;
+                foreach (MeshFilter filter in stage.GetComponentsInChildren<MeshFilter>(true))
+                {
+                    if (filter == null || filter.sharedMesh == null || filter.gameObject.name.StartsWith("Temp_Preview_", StringComparison.Ordinal))
+                        continue;
+                    string meshName = filter.sharedMesh.name;
+                    if (string.Equals(meshName, "Cube", StringComparison.OrdinalIgnoreCase) ||
+                        (filter.sharedMesh.vertexCount == 24 && filter.sharedMesh.triangles.Length == 36))
+                    {
+                        backdrop = filter;
+                        break;
+                    }
+                }
+
+                backdropSearchDone = true;
+                if (backdrop == null)
+                {
+                    WriteKeepStyleLog("[preview backdrop] stage cube not found");
+                    return;
+                }
+
+                if (previewBackdropSphere == null)
+                {
+                    GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                    previewBackdropSphere = sphere.GetComponent<MeshFilter>().sharedMesh;
+                    previewBackdropSphere.name = "Keep Style Preview Backdrop Sphere";
+                    previewBackdropSphere.hideFlags = HideFlags.HideAndDontSave;
+                    Collider collider = sphere.GetComponent<Collider>();
+                    if (collider != null) UnityEngine.Object.Destroy(collider);
+                    UnityEngine.Object.Destroy(sphere);
+                }
+
+                string oldMesh = backdrop.sharedMesh.name;
+                backdrop.sharedMesh = previewBackdropSphere;
+                WriteKeepStyleLog("[preview backdrop] replaced " + backdrop.gameObject.name + "/" + oldMesh + " with sphere");
+            }
+
+            private static void EndPreviewRender()
+            {
+                RestoreSun();
+            }
+
+            private static Exception Finalizer(Exception __exception)
+            {
+                RestoreSun();
+                return __exception;
+            }
+
+            private static void RestoreSun()
+            {
+                PreviewSunState state = activeState;
+                if (state == null || state.restored)
+                    return;
+                activeState = null;
+                state.restored = true;
+                for (int i = state.renderers.Count - 1; i >= 0; i--)
+                {
+                    PreviewRendererState rendererState = state.renderers[i];
+                    if (rendererState.renderer != null && rendererState.propertyBlock != null)
+                    {
+                        try { rendererState.renderer.SetPropertyBlock(rendererState.propertyBlock); }
+                        catch (Exception) { }
+                    }
+                }
+                if (state.sun != null && SunUpdate != null)
+                {
+                    try
+                    {
+                        state.sun.hour = state.hour;
+                        SunUpdate.Invoke(state.sun, null);
+                        if (state.hasDirectionalIntensity && state.directionalIntensityProperty != null && state.directionalIntensityProperty.CanWrite)
+                            state.directionalIntensityProperty.SetValue(state.directionalData, state.directionalIntensity, null);
+                    }
+                    catch (Exception) { }
+                }
             }
         }
 
