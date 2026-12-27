@@ -202,7 +202,6 @@ namespace KeepStyle
             public string path;
             public BuildingSets family;
             public int index;
-            public bool diagnose;
         }
 
         private sealed class StyleTooltipPreview
@@ -264,13 +263,9 @@ namespace KeepStyle
         private static Sprite expandedGroupArrow;
         private static Sprite solidTooltipSprite;
         private static readonly FieldInfo DropdownPopupField = AccessTools.Field(typeof(TMP_Dropdown), "m_Dropdown");
-        private static readonly object KeepStyleLogLock = new object();
-
         private int constructionRevision;
         private StylePicker stylePicker;
         private bool stylePreviewQueueRunning;
-        private int previewDiagnosticsBuiltIn;
-        private int previewDiagnosticsModded;
         private static int contextFrame = -1;
         private static LotDesigner contextDesigner;
         private static string cachedContext;
@@ -285,22 +280,9 @@ namespace KeepStyle
         private StyleGroupSettings persistentData = new StyleGroupSettings();
         private const string GlobalSettingsFileName = "KeepStyle.json";
         private const string CityDataFileName = "lot-state.json";
-        private const string PreviewCacheVersion = "preview-v14";
-
-        private static void WriteKeepStyleLog(string message)
-        {
-            KeepStyleMod mod = Instance;
-            if (mod == null || string.IsNullOrEmpty(mod.SettingsFolder)) return;
-            try
-            {
-                Directory.CreateDirectory(mod.SettingsFolder);
-                string path = Path.Combine(mod.SettingsFolder, "KeepStyle.log");
-                string line = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture) + " " + message + Environment.NewLine;
-                lock (KeepStyleLogLock)
-                    File.AppendAllText(path, line, new System.Text.UTF8Encoding(false));
-            }
-            catch (Exception) { }
-        }
+        private const string PreviewCacheVersion = "preview-v20";
+        private static readonly FieldInfo PreviewScratchLotField = AccessTools.Field(typeof(SGModBuildingCategory), "scratchLot");
+        private static readonly FieldInfo PreviewStageObjectField = AccessTools.Field(typeof(UIPreviewGenerator), "stageObject");
 
         public override void OnLoad()
         {
@@ -539,7 +521,7 @@ namespace KeepStyle
                 Directory.CreateDirectory(SettingsFolder);
                 File.WriteAllText(Path.Combine(SettingsFolder, GlobalSettingsFileName), JsonConvert.SerializeObject(persistentData, Formatting.Indented));
             }
-            catch (Exception ex) { WriteKeepStyleLog("Failed to save KeepStyle.json: " + ex); }
+            catch (Exception) { }
         }
 
         private void LoadCityData(SaveData state)
@@ -2370,15 +2352,7 @@ namespace KeepStyle
 
             string folder = Path.Combine(SettingsFolder, "style-previews");
             string path = Path.Combine(folder, Uri.EscapeDataString(key) + ".png");
-            bool builtin = option.index >= 0 && family.lod0Sets != null && option.index < family.lod0Sets.Length &&
-                family.lod0Sets[option.index] != null && string.IsNullOrEmpty(family.lod0Sets[option.index].contentID);
-            bool diagnose = builtin ? previewDiagnosticsBuiltIn < 3 : previewDiagnosticsModded < 3;
-            if (diagnose)
-            {
-                if (builtin) previewDiagnosticsBuiltIn++;
-                else previewDiagnosticsModded++;
-            }
-            if (!diagnose && File.Exists(path))
+            if (File.Exists(path))
             {
                 try
                 {
@@ -2407,7 +2381,7 @@ namespace KeepStyle
             }
 
             stylePreviewCallbacks[key] = new List<Action<Sprite>> { ready };
-            stylePreviewQueue.Enqueue(new StylePreviewRequest { key = key, path = path, family = family, index = option.index, diagnose = diagnose });
+            stylePreviewQueue.Enqueue(new StylePreviewRequest { key = key, path = path, family = family, index = option.index });
             if (!stylePreviewQueueRunning)
             {
                 stylePreviewQueueRunning = true;
@@ -2448,57 +2422,39 @@ namespace KeepStyle
                         if (preview.mesh != null && previewSourceMaterial != null)
                         {
                             coloredMaterial = new Material(previewSourceMaterial);
-                            PreviewDaylightRenderPatch.diagnosticKey = request.diagnose ? request.key : null;
-                            if (request.diagnose)
-                            {
-                                Texture tint = coloredMaterial.HasProperty("_TintMask") ? coloredMaterial.GetTexture("_TintMask") : null;
-                                WriteKeepStyleLog("[preview diagnostic] source=" + request.key + " material=" + coloredMaterial.name +
-                                    " shader=" + (coloredMaterial.shader == null ? "null" : coloredMaterial.shader.name) +
-                                    " tint=" + (tint == null ? "none" : tint.name) + " b=" + coloredMaterial.HasProperty("_BColor") +
-                                    " r=" + coloredMaterial.HasProperty("_RColor") + " vertices=" + preview.mesh.vertexCount +
-                                    " meshColors=" + preview.mesh.colors32.Length +
-                                    " buildingMaterial=" + (buildingMaterial == null ? "null" : buildingMaterial.name + "/" +
-                                        (buildingMaterial.shader == null ? "null" : buildingMaterial.shader.name)));
-                            }
                             if (ColorManager._?.wallColorSets != null && ColorManager._.wallColorSets.Length > 0)
                             {
                                 ColorSet firstPalette = ColorManager._.wallColorSets[0];
                                 if (firstPalette?.colorSet != null && firstPalette.colorSet.Length > 0)
                                 {
                                     (Color primary, Color secondary) = ChooseRandomPreviewColors(firstPalette);
-                                    Color rawPrimary = primary;
-                                    Color rawSecondary = secondary;
+                                    Color roof = ChooseRandomPreviewRoofColor(firstPalette);
                                     primary = ColorManager.EstatatizeWallColor(primary, request.family.estate, false);
                                     secondary = ColorManager.EstatatizeWallColor(secondary, request.family.estate, false);
-                                    tintedAlbedo = BuildTintedPreviewAlbedo(buildingMaterial, primary, secondary);
+                                    tintedAlbedo = BuildTintedPreviewAlbedo(buildingMaterial, primary, secondary, roof);
                                     if (tintedAlbedo != null && coloredMaterial.HasProperty("_AlbedoMap"))
                                         coloredMaterial.SetTexture("_AlbedoMap", tintedAlbedo);
-                                    ApplyFacadePreviewColors(coloredMaterial, primary, secondary);
-                                    PreviewDaylightRenderPatch.SetBuildingColors(primary, secondary);
-                                    if (request.diagnose)
-                                        WriteKeepStyleLog("[preview colors] source=" + request.key +
-                                            " estate=" + request.family.estate +
-                                            " rawPrimary=" + rawPrimary + " rawSecondary=" + rawSecondary +
-                                            " appliedPrimary=" + primary + " appliedSecondary=" + secondary +
-                                            " sourceMaterial=" + coloredMaterial.name + "/" +
-                                            (coloredMaterial.shader == null ? "null" : coloredMaterial.shader.name) +
-                                            " colorProperties=" + coloredMaterial.HasProperty("_BColor") + "," +
-                                                coloredMaterial.HasProperty("_RColor") + "," + coloredMaterial.HasProperty("_BaseColor") + "," +
-                                                coloredMaterial.HasProperty("_Color") + " tintBaked=" + (tintedAlbedo != null));
+                                    ApplyFacadePreviewColors(coloredMaterial, primary, secondary, roof);
+                                    PreviewDaylightRenderPatch.SetBuildingColors(primary, secondary, roof);
                                 }
                             }
-                            else if (request.diagnose) WriteKeepStyleLog("[preview diagnostic] palette unavailable: " + request.key);
                             if (preview.glass != null) coloredGlass = new Material(preview.glass);
 
                             UIPreviewGenerator generator = UIPreviewGenerator._;
                             if (generator != null)
                             {
+                                List<GameObject> previewProps = null;
                                 try
                                 {
+                                    previewProps = CreateStylePreviewProps(request, generator);
                                     yield return generator.CapturePreviewCoroutine(preview.mesh, coloredMaterial, 256, 3f, captured => sprite = captured,
                                         preview.rotationY, 0f, null, coloredGlass, 0f);
                                 }
-                                finally { PreviewDaylightRenderPatch.ClearBuildingColors(); }
+                                finally
+                                {
+                                    DestroyPreviewProps(previewProps);
+                                    PreviewDaylightRenderPatch.ClearBuildingColors();
+                                }
                             }
                             else PreviewDaylightRenderPatch.ClearBuildingColors();
                         }
@@ -2506,7 +2462,6 @@ namespace KeepStyle
                     finally
                     {
                         PreviewDaylightRenderPatch.ClearBuildingColors();
-                        PreviewDaylightRenderPatch.diagnosticKey = null;
                         if (coloredMaterial != null) UnityEngine.Object.Destroy(coloredMaterial);
                         if (coloredGlass != null) UnityEngine.Object.Destroy(coloredGlass);
                         if (tintedAlbedo != null) UnityEngine.Object.Destroy(tintedAlbedo);
@@ -2524,11 +2479,154 @@ namespace KeepStyle
                     }
                     catch (Exception) { }
                 }
-                if (request.diagnose) WriteKeepStyleLog("[preview diagnostic] captured=" + (sprite != null) + " " + request.key);
                 CompleteStylePreview(request.key, sprite);
                 yield return null;
             }
             stylePreviewQueueRunning = false;
+        }
+
+        private static List<GameObject> CreateStylePreviewProps(StylePreviewRequest request, UIPreviewGenerator generator)
+        {
+            List<GameObject> created = new List<GameObject>();
+            try
+            {
+                LotUnit lot = PreviewScratchLotField?.GetValue(null) as LotUnit;
+                if (lot == null || request?.family == null || request.index < 0 || request.index >= request.family.lod0Sets.Length ||
+                    LotManager.building == null || VPIGBuildingManager.Catalog() == null || PropsLibrary._ == null)
+                    return created;
+
+                GameObject stage = PreviewStageObjectField?.GetValue(generator) as GameObject;
+                if (stage == null) return created;
+
+                lot.data.set[0] = (byte)request.index;
+                lot.data.buildingSetID = SGModBuilding.GetID(request.family, request.index);
+                LotBuilding building = LotManager.building;
+                BlockData[] blocks = building.BlockDataOf(lot);
+                lot.data.blockData = blocks;
+                Vector3 normalizationOffset = GetStylePreviewNormalizationOffset(lot, building, request.family.lod0Sets[request.index], blocks);
+                lot.pus.Clear();
+                new LotProping().GatherPropsOnBuildingBlocks(lot);
+
+                foreach (PropUnit propUnit in lot.pus)
+                {
+                    if (propUnit == null || propUnit.propType == PropType.BrandSign || propUnit.propType == PropType.Smoke ||
+                        propUnit.propType == PropType.Flora)
+                        continue;
+
+                    Unity.Mathematics.int2 seed = new Unity.Mathematics.int2(
+                        (int)(propUnit.position.x * 10f) + 7919 * (int)(propUnit.position.y * 10f),
+                        (int)(propUnit.position.z * 10f) + 7919 * lot.data.lotIndex);
+                    if (Utils.GetDeterministic01(seed) > PropsLibrary.GetPropDensity(lot.estate, propUnit.propType, propUnit.space, lot.isHouse))
+                        continue;
+
+                    int propSize;
+                    GameObject prefab = PropsLibrary._.GetRandom(lot, propUnit.propType, seed, out propSize, propUnit.space);
+                    if (prefab == null) continue;
+
+                    float extraRotation = propUnit.propType == PropType.Roof ? Utils.GetRandomRotation(seed) : 0f;
+                    GameObject root = new GameObject("Keep Style Preview " + propUnit.propType);
+                    created.Add(root);
+                    root.transform.SetParent(stage.transform, true);
+                    root.transform.SetPositionAndRotation(
+                        generator.spawnPoint + normalizationOffset + propUnit.position,
+                        Quaternion.Euler(0f, propUnit.rotationY + extraRotation, 0f));
+                    root.transform.localScale = Vector3.one;
+                    CopyPreviewPropRenderers(prefab.transform, root.transform, stage.layer);
+                }
+            }
+            catch (Exception)
+            {
+                DestroyPreviewProps(created);
+                created.Clear();
+            }
+
+            return created;
+        }
+
+        private static Vector3 GetStylePreviewNormalizationOffset(LotUnit lot, LotBuilding building, Set set, BlockData[] blocks)
+        {
+            List<CombineInstance> parts = new List<CombineInstance>();
+            float blockHeight = Assets.GetBlockHeight(lot.estate, lot.data.floorsReal, lot.rci);
+            foreach (BlockData block in blocks)
+            {
+                if (block.shape == 5 || (block.shape == 4 && block.roof == 0)) continue;
+                GameObject prefab = set.GetSubSetOrNull(building.GetSubSet(lot, block.floorBLOCK, block), block.shape);
+                MeshFilter filter = prefab == null ? null : prefab.GetComponent<MeshFilter>();
+                if (filter == null || filter.sharedMesh == null) continue;
+                parts.Add(new CombineInstance
+                {
+                    mesh = filter.sharedMesh,
+                    transform = Matrix4x4.TRS(
+                        building.TileToBlockPosition(lot, block, blockHeight),
+                        Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f),
+                        Vector3.one)
+                });
+            }
+
+            if (parts.Count == 0) return Vector3.zero;
+            Mesh combined = new Mesh { indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
+            try
+            {
+                combined.CombineMeshes(parts.ToArray(), mergeSubMeshes: true, useMatrices: true);
+                Bounds bounds = combined.bounds;
+                return new Vector3(-bounds.center.x, -bounds.min.y, -bounds.center.z);
+            }
+            finally
+            {
+                UnityEngine.Object.Destroy(combined);
+            }
+        }
+
+        private static void CopyPreviewPropRenderers(Transform source, Transform parent, int layer)
+        {
+            HashSet<Renderer> lodRenderers = new HashSet<Renderer>();
+            HashSet<Renderer> nearRenderers = new HashSet<Renderer>();
+            foreach (LODGroup group in source.GetComponentsInChildren<LODGroup>(true))
+            {
+                LOD[] lods = group.GetLODs();
+                for (int i = 0; i < lods.Length; i++)
+                    foreach (Renderer renderer in lods[i].renderers)
+                        if (renderer != null) lodRenderers.Add(renderer);
+                if (lods.Length > 0)
+                    foreach (Renderer renderer in lods[0].renderers)
+                        if (renderer != null) nearRenderers.Add(renderer);
+            }
+            CopyPreviewPropRenderers(source, parent, layer, lodRenderers, nearRenderers);
+        }
+
+        private static void CopyPreviewPropRenderers(Transform source, Transform parent, int layer,
+            HashSet<Renderer> lodRenderers, HashSet<Renderer> nearRenderers)
+        {
+            GameObject copy = new GameObject(source.name);
+            copy.layer = layer;
+            copy.transform.SetParent(parent, false);
+            copy.transform.localPosition = source.localPosition;
+            copy.transform.localRotation = source.localRotation;
+            copy.transform.localScale = source.localScale;
+
+            MeshFilter sourceFilter = source.GetComponent<MeshFilter>();
+            MeshRenderer sourceRenderer = source.GetComponent<MeshRenderer>();
+            bool rendererIsPreviewLod = sourceRenderer != null &&
+                (lodRenderers.Count == 0 || !lodRenderers.Contains(sourceRenderer) || nearRenderers.Contains(sourceRenderer));
+            if (sourceFilter != null && sourceFilter.sharedMesh != null && sourceRenderer != null && rendererIsPreviewLod)
+            {
+                copy.AddComponent<MeshFilter>().sharedMesh = sourceFilter.sharedMesh;
+                MeshRenderer renderer = copy.AddComponent<MeshRenderer>();
+                renderer.sharedMaterials = sourceRenderer.sharedMaterials;
+                renderer.enabled = true;
+                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                renderer.receiveShadows = sourceRenderer.receiveShadows;
+            }
+
+            for (int i = 0; i < source.childCount; i++)
+                CopyPreviewPropRenderers(source.GetChild(i), copy.transform, layer, lodRenderers, nearRenderers);
+        }
+
+        private static void DestroyPreviewProps(List<GameObject> previewProps)
+        {
+            if (previewProps == null) return;
+            foreach (GameObject previewProp in previewProps)
+                if (previewProp != null) UnityEngine.Object.Destroy(previewProp);
         }
 
         private static (Color primary, Color secondary) ChooseRandomPreviewColors(ColorSet palette)
@@ -2570,15 +2668,35 @@ namespace KeepStyle
             return value >= .88f && saturation <= .18f;
         }
 
-        private static void ApplyFacadePreviewColors(Material material, Color primary, Color secondary)
+        private static void ApplyFacadePreviewColors(Material material, Color primary, Color secondary, Color roof)
         {
             if (material == null) return;
             material.SetColor("_BColor", primary);
             material.SetColor("_RColor", secondary);
-            if (material.HasProperty("_GColor")) material.SetColor("_GColor", Color.white);
+            if (material.HasProperty("_GColor")) material.SetColor("_GColor", roof);
         }
 
-        private static Texture2D BuildTintedPreviewAlbedo(Material buildingMaterial, Color primary, Color secondary)
+        private static Color ChooseRandomPreviewRoofColor(ColorSet fallbackPalette)
+        {
+            ColorSet roofPalette = ColorManager._?.houseRoofColors;
+            Color[] roofColors = roofPalette?.colorSet;
+            List<int> choices = new List<int>();
+            ColorSet sourcePalette = roofColors != null && roofColors.Length > 0 ? roofPalette : null;
+            if (sourcePalette?.colorSet != null)
+                for (int i = 0; i < sourcePalette.colorSet.Length; i++)
+                    if (!IsWhitePreviewColor(sourcePalette.colorSet[i])) choices.Add(i);
+            if (choices.Count == 0)
+            {
+                sourcePalette = fallbackPalette;
+                if (sourcePalette?.colorSet != null)
+                    for (int i = 0; i < sourcePalette.colorSet.Length; i++)
+                        if (!IsWhitePreviewColor(sourcePalette.colorSet[i])) choices.Add(i);
+            }
+            if (choices.Count == 0) return new Color(.58f, .39f, .29f, 1f);
+            return sourcePalette.colorSet[choices[UnityEngine.Random.Range(0, choices.Count)]];
+        }
+
+        private static Texture2D BuildTintedPreviewAlbedo(Material buildingMaterial, Color primary, Color secondary, Color roof)
         {
             if (buildingMaterial == null || !buildingMaterial.HasProperty("_BaseColorMap") || !buildingMaterial.HasProperty("_TintMask"))
                 return null;
@@ -2609,7 +2727,7 @@ namespace KeepStyle
                     Color channels = maskPixels[maskY * mask.width + maskX];
                     Color pixel = basePixels[sourceIndex];
                     pixel = Color.Lerp(pixel, secondary, channels.r);
-                    pixel = Color.Lerp(pixel, Color.white, channels.g);
+                    pixel = Color.Lerp(pixel, roof, channels.g);
                     pixel = Color.Lerp(pixel, primary, channels.b);
                     result[sourceIndex] = pixel;
                 }
@@ -3602,6 +3720,9 @@ namespace KeepStyle
         private sealed class PreviewSunState
         {
             public Sun sun;
+            public Camera camera;
+            public float cameraFarClip;
+            public bool hasCameraFarClip;
             public float hour;
             public object directionalData;
             public PropertyInfo directionalIntensityProperty;
@@ -3631,18 +3752,20 @@ namespace KeepStyle
             private static bool hasBuildingColors;
             private static Color primaryBuildingColor;
             private static Color secondaryBuildingColor;
+            private static Color roofBuildingColor;
             private static bool backdropSearchDone;
             private static Mesh previewBackdropSphere;
+            private static GameObject previewBackdropObject;
+            private const float PreviewBackdropRadius = 70f;
             private const float PreviewSunIntensityScale = 0.35f;
             private const float PreviewCameraZoom = 1.5f;
             private const float PreviewCameraElevationDegrees = 8f;
-            private const float PreviewCameraTargetRightShift = -0.4f;
-            public static string diagnosticKey;
-
-            public static void SetBuildingColors(Color primary, Color secondary)
+            private const float PreviewCameraTargetRightShift = -0.25f;
+            public static void SetBuildingColors(Color primary, Color secondary, Color roof)
             {
                 primaryBuildingColor = primary;
                 secondaryBuildingColor = secondary;
+                roofBuildingColor = roof;
                 hasBuildingColors = true;
             }
 
@@ -3685,20 +3808,18 @@ namespace KeepStyle
                     !ReferenceEquals(StageCameraField.GetValue(generator), camera))
                     return;
 
-                if (hasBuildingColors) ReplaceCubeBackdrop(generator);
-
                 PreviewSunState state = new PreviewSunState();
+                state.camera = camera;
+                state.cameraFarClip = camera.farClipPlane;
+                state.hasCameraFarClip = true;
                 activeState = state;
                 try
                 {
+                    if (hasBuildingColors) ReplaceCubeBackdrop(generator, camera);
                     if (hasBuildingColors)
                     {
                         GameObject previewObject = GameObject.Find("Temp_Preview_Mesh");
                         Renderer renderer = previewObject == null ? null : previewObject.GetComponent<Renderer>();
-                        if (diagnosticKey != null)
-                            KeepStyleMod.WriteKeepStyleLog("[preview diagnostic] render=" + diagnosticKey + " renderer=" + (renderer != null) +
-                                " primary=" + primaryBuildingColor + " secondary=" + secondaryBuildingColor +
-                                " sun=" + (Sun._ != null) + " hour=" + (Sun._ == null ? -1f : Sun._.hour));
                         if (renderer != null)
                         {
                             Vector3 buildingCenter = renderer.bounds.center;
@@ -3716,18 +3837,13 @@ namespace KeepStyle
                             Vector3 newOffset = horizontalDirection * (cameraDistanceAfter * Mathf.Cos(elevation)) +
                                 Vector3.up * (cameraDistanceAfter * Mathf.Sin(elevation));
                             camera.transform.SetPositionAndRotation(target + newOffset, Quaternion.LookRotation(-newOffset, Vector3.up));
-                            if (diagnosticKey != null)
-                                KeepStyleMod.WriteKeepStyleLog("[preview camera] source=" + diagnosticKey +
-                                    " distance=" + cameraDistanceBefore + "->" + cameraDistanceAfter +
-                                    " zoom=" + PreviewCameraZoom + " elevation=" + PreviewCameraElevationDegrees +
-                                    " targetRightShift=" + PreviewCameraTargetRightShift);
                             MaterialPropertyBlock previous = new MaterialPropertyBlock();
                             renderer.GetPropertyBlock(previous);
                             state.renderers.Add(new PreviewRendererState { renderer = renderer, propertyBlock = previous });
                             MaterialPropertyBlock colors = new MaterialPropertyBlock();
                             colors.SetColor("_BColor", primaryBuildingColor);
                             colors.SetColor("_RColor", secondaryBuildingColor);
-                            colors.SetColor("_GColor", Color.white);
+                            colors.SetColor("_GColor", roofBuildingColor);
                             renderer.SetPropertyBlock(colors);
                         }
                     }
@@ -3752,11 +3868,6 @@ namespace KeepStyle
                         SunUpdate.Invoke(sun, null);
                         if (state.hasDirectionalIntensity && state.directionalIntensityProperty.CanWrite)
                             state.directionalIntensityProperty.SetValue(state.directionalData, state.directionalIntensity * PreviewSunIntensityScale, null);
-                        if (diagnosticKey != null)
-                            KeepStyleMod.WriteKeepStyleLog("[preview lighting] source=" + diagnosticKey +
-                                " sunIntensity=" + (state.hasDirectionalIntensity ? state.directionalIntensity.ToString(CultureInfo.InvariantCulture) : "unavailable") +
-                                "->" + (state.hasDirectionalIntensity ? (state.directionalIntensity * PreviewSunIntensityScale).ToString(CultureInfo.InvariantCulture) : "unavailable") +
-                                " scale=" + PreviewSunIntensityScale);
                     }
                 }
                 catch (Exception)
@@ -3765,47 +3876,116 @@ namespace KeepStyle
                 }
             }
 
-            private static void ReplaceCubeBackdrop(UIPreviewGenerator generator)
+            private static void ReplaceCubeBackdrop(UIPreviewGenerator generator, Camera camera)
             {
-                if (backdropSearchDone || generator == null || StageObjectField == null) return;
-                GameObject stage = StageObjectField.GetValue(generator) as GameObject;
-                if (stage == null) return;
-
-                MeshFilter backdrop = null;
-                foreach (MeshFilter filter in stage.GetComponentsInChildren<MeshFilter>(true))
+                if (generator == null) return;
+                if (StageObjectField == null)
                 {
-                    if (filter == null || filter.sharedMesh == null || filter.gameObject.name.StartsWith("Temp_Preview_", StringComparison.Ordinal))
-                        continue;
-                    string meshName = filter.sharedMesh.name;
-                    if (string.Equals(meshName, "Cube", StringComparison.OrdinalIgnoreCase) ||
-                        (filter.sharedMesh.vertexCount == 24 && filter.sharedMesh.triangles.Length == 36))
-                    {
-                        backdrop = filter;
-                        break;
-                    }
+                    backdropSearchDone = true;
+                    return;
                 }
-
-                backdropSearchDone = true;
-                if (backdrop == null)
+                GameObject stage = StageObjectField.GetValue(generator) as GameObject;
+                if (stage == null)
                 {
-                    WriteKeepStyleLog("[preview backdrop] stage cube not found");
+                    backdropSearchDone = true;
                     return;
                 }
 
-                if (previewBackdropSphere == null)
+                if (!backdropSearchDone)
                 {
-                    GameObject sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-                    previewBackdropSphere = sphere.GetComponent<MeshFilter>().sharedMesh;
-                    previewBackdropSphere.name = "Keep Style Preview Backdrop Sphere";
-                    previewBackdropSphere.hideFlags = HideFlags.HideAndDontSave;
-                    Collider collider = sphere.GetComponent<Collider>();
-                    if (collider != null) UnityEngine.Object.Destroy(collider);
-                    UnityEngine.Object.Destroy(sphere);
+                    List<MeshFilter> planes = new List<MeshFilter>();
+                    foreach (MeshFilter filter in stage.GetComponentsInChildren<MeshFilter>(true))
+                    {
+                        if (filter == null || filter.sharedMesh == null || filter.gameObject.name.StartsWith("Temp_Preview_", StringComparison.Ordinal))
+                            continue;
+                        string objectName = filter.gameObject.name;
+                        bool namedAxisPlane = string.Equals(objectName, "X_Plane", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(objectName, "Y_Plane", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(objectName, "Z_Plane", StringComparison.OrdinalIgnoreCase);
+                        bool genericBackdropPlane = filter.sharedMesh.name.IndexOf("Quad", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            objectName.IndexOf("Plane", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (namedAxisPlane || genericBackdropPlane) planes.Add(filter);
+                    }
+
+                    if (planes.Count == 0)
+                    {
+                        backdropSearchDone = true;
+                        return;
+                    }
+
+                    MeshRenderer materialSource = null;
+                    int disabledPlaneCount = 0;
+                    foreach (MeshFilter plane in planes)
+                    {
+                        MeshRenderer renderer = plane.GetComponent<MeshRenderer>();
+                        if (renderer == null) continue;
+                        if (materialSource == null && renderer.sharedMaterials != null && renderer.sharedMaterials.Length > 0)
+                            materialSource = renderer;
+                        renderer.enabled = false;
+                        disabledPlaneCount++;
+                    }
+                    if (disabledPlaneCount == 0)
+                    {
+                        backdropSearchDone = true;
+                        return;
+                    }
+
+                    if (previewBackdropSphere == null)
+                    {
+                        GameObject spherePrimitive = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                        Mesh primitiveMesh = spherePrimitive.GetComponent<MeshFilter>().sharedMesh;
+                        previewBackdropSphere = UnityEngine.Object.Instantiate(primitiveMesh);
+                        previewBackdropSphere.name = "Keep Style Preview Backdrop Sphere";
+                        previewBackdropSphere.hideFlags = HideFlags.HideAndDontSave;
+                        int[] triangles = previewBackdropSphere.triangles;
+                        for (int i = 0; i + 2 < triangles.Length; i += 3)
+                        {
+                            int temp = triangles[i + 1];
+                            triangles[i + 1] = triangles[i + 2];
+                            triangles[i + 2] = temp;
+                        }
+                        previewBackdropSphere.triangles = triangles;
+                        Vector3[] normals = previewBackdropSphere.normals;
+                        for (int i = 0; i < normals.Length; i++) normals[i] = -normals[i];
+                        previewBackdropSphere.normals = normals;
+                        Vector4[] tangents = previewBackdropSphere.tangents;
+                        for (int i = 0; i < tangents.Length; i++) tangents[i].w = -tangents[i].w;
+                        previewBackdropSphere.tangents = tangents;
+                        Collider collider = spherePrimitive.GetComponent<Collider>();
+                        if (collider != null) UnityEngine.Object.Destroy(collider);
+                        UnityEngine.Object.Destroy(spherePrimitive);
+                    }
+
+                    previewBackdropObject = new GameObject("Keep Style Preview Spherical Backdrop");
+                    previewBackdropObject.layer = stage.layer;
+                    previewBackdropObject.transform.SetParent(stage.transform, false);
+                    MeshFilter sphereFilter = previewBackdropObject.AddComponent<MeshFilter>();
+                    sphereFilter.sharedMesh = previewBackdropSphere;
+                    MeshRenderer sphereRenderer = previewBackdropObject.AddComponent<MeshRenderer>();
+                    if (materialSource != null)
+                    {
+                        sphereRenderer.sharedMaterials = materialSource.sharedMaterials;
+                        sphereRenderer.receiveShadows = materialSource.receiveShadows;
+                    }
+                    sphereRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                    backdropSearchDone = true;
                 }
 
-                string oldMesh = backdrop.sharedMesh.name;
-                backdrop.sharedMesh = previewBackdropSphere;
-                WriteKeepStyleLog("[preview backdrop] replaced " + backdrop.gameObject.name + "/" + oldMesh + " with sphere");
+                if (previewBackdropObject != null)
+                {
+                    Vector3 stageScale = stage.transform.lossyScale;
+                    previewBackdropObject.transform.localPosition = stage.transform.InverseTransformPoint(generator.spawnPoint);
+                    previewBackdropObject.transform.localRotation = Quaternion.identity;
+                    previewBackdropObject.transform.localScale = new Vector3(
+                        PreviewBackdropRadius * 2f / Mathf.Max(.001f, Mathf.Abs(stageScale.x)),
+                        PreviewBackdropRadius * 2f / Mathf.Max(.001f, Mathf.Abs(stageScale.y)),
+                        PreviewBackdropRadius * 2f / Mathf.Max(.001f, Mathf.Abs(stageScale.z)));
+                    if (camera != null)
+                    {
+                        float requiredFarClip = PreviewBackdropRadius + Vector3.Distance(camera.transform.position, generator.spawnPoint) + 5f;
+                        camera.farClipPlane = Mathf.Max(camera.farClipPlane, requiredFarClip);
+                    }
+                }
             }
 
             private static void EndPreviewRender()
@@ -3826,6 +4006,8 @@ namespace KeepStyle
                     return;
                 activeState = null;
                 state.restored = true;
+                if (state.camera != null && state.hasCameraFarClip)
+                    state.camera.farClipPlane = state.cameraFarClip;
                 for (int i = state.renderers.Count - 1; i >= 0; i--)
                 {
                     PreviewRendererState rendererState = state.renderers[i];

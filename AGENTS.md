@@ -2,9 +2,9 @@
 
 ## Logging and diagnosis
 
-- Write all Keep Style diagnostics and errors to `KeepStyle.log` in the mod's `SettingsFolder`, using `KeepStyleMod.WriteKeepStyleLog`. Do not write mod messages to Unity's `Debug.Log`, `Debug.LogWarning`, or `Player.log`.
-- Include a UTC timestamp in each line. Keep logging bounded: never log per frame or repeatedly log an unchanged value. Remove temporary diagnostics after the issue is resolved unless a low-volume operational error remains useful.
-- When a fix fails twice, stop making isolated speculative edits. Trace the full call path, inspect the fresh `KeepStyle.log`, and add bounded diagnostics at the stages that can identify the first divergence before changing behavior again.
+- Keep runtime code free of diagnostic log writes unless the user explicitly requests logging.
+- If the user requests temporary diagnostics, write them to `KeepStyle.log` in the mod's `SettingsFolder`, include a UTC timestamp, keep output bounded, and remove the temporary logging after the issue is understood.
+- When a fix fails twice, stop making isolated speculative edits. Trace the full call path and inspect fresh application logs or add bounded diagnostics only when requested before changing behavior again.
 
 ## Persistence
 
@@ -15,8 +15,8 @@
 
 ## Preview rendering
 
-- Style preview thumbnails must use the `SGModPreview.material` returned by the game's preview API, not the source `VertexPull` building material. Capture with daytime lighting (prefer noon), with preview-only sunlight reduced, zoom the building to about 1.5x, and use a low, near-frontal camera aimed left of center so the building's left side stays in frame. Replace the preview stage's cube backdrop with a sphere for a rounded light falloff. Exclude white and near-white, low-saturation colors from random preview palette picks. The preview shader lacks the building tint mask, so bake the source material's `_TintMask` into its preview albedo using the primary color for blue, secondary for red, and white for green before capture. Keep the generated preview cache for reuse.
-- When a preview is wrong, inspect the exact prefab material, shader properties, palette availability, applied renderer colors, lighting, and captured output in `KeepStyle.log`.
+- Style preview thumbnails must use the `SGModPreview.material` returned by the game's preview API, not the source `VertexPull` building material. Capture with daytime lighting (prefer noon), with preview-only sunlight reduced, zoom the building to about 1.5x, and use a low, near-frontal camera aimed slightly right of center so the left wing sits close to the left edge with a small gap. Replace the preview stage's three backdrop planes with an inward-facing sphere for a rounded light falloff. Exclude white and near-white, low-saturation colors from random preview palette picks, including roof colors. The preview shader lacks the building tint mask, so bake the source material's `_TintMask` into its preview albedo using the primary color for blue, secondary for red, and a non-white preview roof color for green before capture. Render prop-anchor prefabs from the same block metadata into the preview stage, and remove the temporary render objects after capture. Keep the generated preview cache for reuse.
+- When a preview is wrong, inspect the exact prefab material, shader properties, palette availability, applied renderer colors, lighting, and captured preview image.
 
 ## Working and verification
 
