@@ -20,6 +20,7 @@ namespace KeepStyle
         public sealed class Settings
         {
             public bool allowShorterSteppedBuildings;
+            public bool fixEntrances = true;
         }
 
 
@@ -221,6 +222,7 @@ namespace KeepStyle
         }
 
         public static KeepStyleMod Instance;
+        internal string DoorLogFolder => SettingsFolder;
         [ThreadStatic] private static LotUnit steppedSectionContextLot;
         [ThreadStatic] private static int? steppedSectionContextFloors;
         public Settings settings;
@@ -326,6 +328,11 @@ namespace KeepStyle
             ui.AddToggle("Allow shorter stepped buildings", settings.allowShorterSteppedBuildings, enabled =>
             {
                 settings.allowShorterSteppedBuildings = enabled;
+                SGModSettings.Save(this, settings);
+            });
+            ui.AddToggle("Fix Entrances", settings.fixEntrances, enabled =>
+            {
+                settings.fixEntrances = enabled;
                 SGModSettings.Save(this, settings);
             });
         }
