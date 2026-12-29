@@ -5,822 +5,101 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Mathematics;
 
 namespace KeepStyle
 {
-    [HarmonyPatch(typeof(VPIGBuildingRecordBuilder), "Build")]
     internal static class LotDoorAccessPatch
     {
-        [ThreadStatic] private static LotUnit recordBuildLot;
-        [ThreadStatic] private static Dictionary<int, DoorCandidate> activeEntrances;
-        [ThreadStatic] private static HashSet<int> activeGroundCells;
-        [ThreadStatic] private static Dictionary<int, List<int>> activeAllowedSides;
-        [ThreadStatic] private static DoorDecisionLog activeLog;
-        [ThreadStatic] private static bool activeUseGeometry;
-        private static DoorTemplate fallbackDoorTemplate;
-        private static readonly ConditionalWeakTable<VPIGCatalog, CatalogDoor> catalogDoors = new ConditionalWeakTable<VPIGCatalog, CatalogDoor>();
-        private static readonly ConditionalWeakTable<LotUnit, PlacedPropLogState> placedPropLogs = new ConditionalWeakTable<LotUnit, PlacedPropLogState>();
+        private static Mesh setADoorPairMesh;
+        private static Mesh setADoorPairG1Mesh;
 
-        private sealed class PlacedPropLogState
+        private sealed class ConstructionPlan
         {
-            public int logged;
-            public bool trackingLogged;
+            public readonly Dictionary<int, byte> rowOverrides = new Dictionary<int, byte>();
+            public readonly Dictionary<int, int> setADoorSides = new Dictionary<int, int>();
+            public readonly HashSet<int> loggedAppliedRowOverrides = new HashSet<int>();
+            public Set style;
         }
 
-        private sealed class CatalogDoor
+        private sealed class SectionDoorInfo
         {
-            public int geometry;
-            public DoorTemplate template;
+            public int sideMask;
+            public bool requiresSyntheticDoor;
+            public int syntheticSide = -1;
         }
 
-        private sealed class BuildState
+        private sealed class DoorPropExclusion
         {
-            public LotUnit previousLot;
-            public Dictionary<int, DoorCandidate> previousEntrances;
-            public HashSet<int> previousGroundCells;
-            public Dictionary<int, List<int>> previousAllowedSides;
-            public DoorDecisionLog previousLog;
-            public bool previousUseGeometry;
+            public readonly Dictionary<long, List<DoorFrontPlacement>> placements = new Dictionary<long, List<DoorFrontPlacement>>();
         }
 
-        private sealed class ComponentLog
+        private sealed class DoorFrontPlacement
         {
-            public int number, cells, currentRowDetectedSections, taggedDoors, selectedNative, selectedFallback, changedRows, replacedDoorRows, keptDoorRecords, removedDoorRecords, generatedDoors;
-            public readonly HashSet<int> changedCells = new HashSet<int>();
-            public readonly HashSet<int> invalidatedNativeCells = new HashSet<int>();
-            public readonly HashSet<int> doorlessFailureCells = new HashSet<int>();
-        }
-
-        private sealed class DoorDecisionLog
-        {
-            public int lot;
-            public string style;
-            public int totalComponents, omitted;
-            public readonly List<ComponentLog> components = new List<ComponentLog>();
-            public readonly Dictionary<int, ComponentLog> cells = new Dictionary<int, ComponentLog>();
-            public readonly List<string> details = new List<string>();
-            public readonly HashSet<int> roadEdgeChecks = new HashSet<int>();
-            public readonly Dictionary<int, SideDecision> sideDecisions = new Dictionary<int, SideDecision>();
-            public void Detail(string message)
-            {
-                if (details.Count < 200) details.Add(message);
-                else omitted++;
-            }
-            public ComponentLog Component(BlockData block)
-            {
-                cells.TryGetValue(Key(block.x, block.z), out ComponentLog component);
-                return component;
-            }
-        }
-
-        private sealed class SideDecision
-        {
-            public bool allowed;
-            public bool street;
-            public string surface;
-        }
-
-        private sealed class DoorCandidate
-        {
-            public BlockData block;
-            public int side;
-            public bool street;
-            public int boundaryEdge;
-            public int doorRow = -1;
-            public DoorTemplate generatedDoor;
-        }
-
-        private sealed class DoorTemplate
-        {
-            public Mesh mesh;
-            public Material material;
+            public Vector3 position;
+            public Quaternion rotation;
+            public Vector3 wallPoint;
+            public Vector3 towardWall;
         }
 
         private sealed class BoundaryEdge
         {
             public BlockData block;
             public int side;
-            public int ax;
-            public int az;
-            public int bx;
-            public int bz;
         }
 
-        [HarmonyPriority(Priority.Last)]
-        private static void Prefix(LotUnit lu, out BuildState __state)
+        private sealed class BuildingDecision
         {
-            __state = new BuildState
-            {
-                previousLot = recordBuildLot,
-                previousEntrances = activeEntrances,
-                previousGroundCells = activeGroundCells,
-                previousAllowedSides = activeAllowedSides,
-                previousLog = activeLog,
-                previousUseGeometry = activeUseGeometry
-            };
-            try
-            {
-                if (KeepStyleMod.Instance?.settings?.fixEntrances != true)
-                {
-                    WriteDoorLog("entrance phase=building-prefix skipped reason=Fix Entrances disabled");
-                    return;
-                }
-                if (lu?.data == null)
-                {
-                    WriteDoorLog("entrance phase=building-prefix skipped reason=lot or lot data missing");
-                    return;
-                }
-                if (lu.data.state == LotState.Provisional)
-                {
-                    WriteDoorLog("entrance phase=building-prefix skipped lot=" + lu.data.lotIndex + " reason=provisional lot");
-                    return;
-                }
+            public int number;
+            public readonly Dictionary<int, byte> sections = new Dictionary<int, byte>();
+            public readonly Dictionary<int, string> sectionLabels = new Dictionary<int, string>();
+        }
 
-                BuildingSets family = Assets._.GetBuildingSets(lu);
-                if (family?.lod0Sets == null || lu.data.set == null || lu.data.set.Length == 0)
-                {
-                    WriteDoorLog("entrance phase=building-prefix skipped lot=" + lu.data.lotIndex +
-                        " reason=building family, style sets, or lot style index missing");
-                    return;
-                }
-                int styleIndex = lu.data.set[0];
-                if (styleIndex < 0 || styleIndex >= family.lod0Sets.Length)
-                {
-                    WriteDoorLog("entrance phase=building-prefix skipped lot=" + lu.data.lotIndex +
-                        " reason=style index out of range index=" + styleIndex + " sets=" + family.lod0Sets.Length);
-                    return;
-                }
-                Set style = family.lod0Sets[styleIndex];
-                LogSelectedSectionPropMetadata(lu, style);
-                PlacedPropLogState propLogState = placedPropLogs.GetValue(lu, _ => new PlacedPropLogState());
-                if (!propLogState.trackingLogged)
-                {
-                    propLogState.trackingLogged = true;
-                    WriteDoorLog("lot=" + lu.data.lotIndex + " placed-prop tracking armed owner=" + lu.GetType().FullName);
-                }
-                int taggedDoorPrefabs = CountTaggedDoorPrefabs(style);
-                // Geometry may guide row/entrance selection, but output mesh rewriting stays disabled.
-                // The detector now rejects non-door proportions and surfaces off the facade plane.
-                bool useGeometry = taggedDoorPrefabs == 0;
+        private sealed class DecisionLog
+        {
+            public int lot;
+            public string zone;
+            public string rci;
+            public string style;
+            public readonly List<BuildingDecision> buildings = new List<BuildingDecision>();
+        }
 
-                Dictionary<int, DoorCandidate> entrances = new Dictionary<int, DoorCandidate>();
-                HashSet<int> groundCells = new HashSet<int>();
-                Dictionary<int, List<int>> allowedSides = new Dictionary<int, List<int>>();
-                List<List<BlockData>> components = GetGroundComponents(lu);
-                DoorDecisionLog log = new DoorDecisionLog { lot = lu.data.lotIndex, style = style.name, totalComponents = components.Count };
-                DoorTemplate fallbackDoor = fallbackDoorTemplate;
-                if (fallbackDoor == null)
-                    log.Detail("fallback template unavailable before selection");
-                recordBuildLot = null;
-                activeEntrances = null;
-                activeGroundCells = null;
-                activeAllowedSides = null;
-                activeLog = null;
-                activeUseGeometry = useGeometry;
-                log.Detail("styleTaggedDoorPrefabs=" + taggedDoorPrefabs + " doorDetection=" + (useGeometry ? "geometry" : "SGBlockExtras markers only"));
-                foreach (List<BlockData> component in components)
-                {
-                    ComponentLog componentLog = new ComponentLog { number = log.components.Count + 1, cells = component.Count };
-                    log.components.Add(componentLog);
-                    foreach (BlockData block in component)
-                    {
-                        log.cells[Key(block.x, block.z)] = componentLog;
-                        try
-                        {
-                            byte row = LotManager.building.GetSubSet(lu, 0, block);
-                            GameObject prefab = style.GetSubSetOrNull(row, block.shape);
-                            List<SGBlockExtras> extras = GetDoorExtras(prefab);
-                            int doors = 0;
-                            foreach (SGBlockExtras item in extras) doors += item.doors?.Length ?? 0;
-                            bool geometricDoor = useGeometry && KeepStyleDoorWindows.HasDoor(prefab, style.material);
-                            if (doors > 0 || geometricDoor)
-                            {
-                                componentLog.currentRowDetectedSections++;
-                                componentLog.taggedDoors += doors;
-                                log.Detail("building=" + componentLog.number + " cell=" + Cell(block) + " row=" + row + " shape=" + block.shape +
-                                    " taggedDoors=" + doors + " geometricDoor=" + geometricDoor);
-                                if (doors > 0)
-                                    foreach (SGBlockExtras item in extras) LogDoorSides(log, componentLog, lu, block, item);
-                            }
-                        }
-                        catch (Exception exception) { log.Detail("building=" + componentLog.number + " cell=" + Cell(block) + " diagnostics failed: " + exception.Message); }
-                    }
-                    foreach (BlockData block in component) groundCells.Add(Key(block.x, block.z));
-                    List<BoundaryEdge> boundary = GetBoundary(component);
-                    List<DoorCandidate> candidates = GetCandidates(lu, boundary, log);
-                    List<DoorCandidate> selected = SelectEntrances(lu, style, candidates, boundary, fallbackDoor, log, componentLog, useGeometry);
-                    foreach (DoorCandidate entrance in selected)
-                    {
-                        int key = Key(entrance.block.x, entrance.block.z);
-                        entrances[key] = entrance;
-                        if (!allowedSides.TryGetValue(key, out List<int> sides))
-                            allowedSides.Add(key, sides = new List<int>());
-                        if (!sides.Contains(entrance.side)) sides.Add(entrance.side);
-                        if (entrance.generatedDoor == null) componentLog.selectedNative++;
-                        else componentLog.selectedFallback++;
-                        log.Detail("building=" + componentLog.number + " cell=" + Cell(entrance.block) + " row=" + entrance.doorRow + " side=" + SideName(entrance.side) + " surface=" + DescribeSurface(lu, entrance.block, entrance.side) + " decision=" + (entrance.generatedDoor == null ? "keep selected native entrance" : "add fallback: no usable native entrance"));
-                    }
-                    if (selected.Count == 0)
-                        log.Detail("building=" + componentLog.number + " decision=no entrance selected; allowedEdges=" + candidates.Count + " fallbackAvailable=" + (fallbackDoor != null));
-                }
+        private static readonly ConditionalWeakTable<LotUnit, ConstructionPlan> plans = new ConditionalWeakTable<LotUnit, ConstructionPlan>();
+        private static readonly ConditionalWeakTable<LotUnit, DoorPropExclusion> doorPropExclusions = new ConditionalWeakTable<LotUnit, DoorPropExclusion>();
 
-                recordBuildLot = lu;
-                activeEntrances = entrances;
-                activeGroundCells = groundCells;
-                activeAllowedSides = allowedSides;
-                activeLog = log;
-                WriteDoorLog("select style=" + style.name + " components=" + components.Count +
-                    " groundCells=" + groundCells.Count + " selectedCellsWithAllowedSides=" + allowedSides.Count +
-                    " selectedEntrances=" + entrances.Count + " fallbackTemplateAvailable=" + (fallbackDoor != null));
-            }
-            catch (Exception)
+        [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.ConstructBlockData))]
+        private static class DoorFrontPropPlanPatch
+        {
+            private static void Postfix(LotBuilding __instance, LotUnit lu)
             {
-                recordBuildLot = __state.previousLot;
-                activeEntrances = __state.previousEntrances;
-                activeGroundCells = __state.previousGroundCells;
-                activeAllowedSides = __state.previousAllowedSides;
-                activeLog = __state.previousLog;
-                activeUseGeometry = __state.previousUseGeometry;
+                if (__instance == null || lu?.data?.blockData == null ||
+                    (lu.data.state != LotState.Constructing && lu.data.state != LotState.Upgrading)) return;
+                try { BuildDoorFrontPropExclusion(lu, __instance); }
+                catch (Exception) { doorPropExclusions.Remove(lu); }
             }
         }
 
-        [HarmonyFinalizer]
-        private static Exception Finalizer(Exception __exception, BuildState __state)
+        [HarmonyPatch(typeof(PropsLibrary), nameof(PropsLibrary.GetRandom))]
+        private static class DoorFrontGroundPropPatch
         {
-            if (activeLog != null && activeLog != __state.previousLog) FlushDecisionLog(activeLog, __exception);
-            recordBuildLot = __state.previousLot;
-            activeEntrances = __state.previousEntrances;
-            activeGroundCells = __state.previousGroundCells;
-            activeAllowedSides = __state.previousAllowedSides;
-            activeLog = __state.previousLog;
-            activeUseGeometry = __state.previousUseGeometry;
-            return __exception;
-        }
-
-        [HarmonyPatch(typeof(LotBuilding), "GetSubSet")]
-        private static class GroundSectionPatch
-        {
-            [HarmonyPriority(Priority.Last)]
-            private static void Postfix(LotUnit lu, int floorBLOCK, BlockData bd, ref byte __result)
+            private static void Postfix(LotUnit lu, PropType spot, int2 seed, int availableSpace,
+                ref int propSize, ref GameObject __result)
             {
-                if (recordBuildLot != lu || floorBLOCK != 0 || lu?.data?.blockData == null) return;
+                if (__result == null || lu == null ||
+                    !doorPropExclusions.TryGetValue(lu, out DoorPropExclusion exclusion) ||
+                    !exclusion.placements.TryGetValue(SeedKey(seed.x, seed.y), out List<DoorFrontPlacement> placements)) return;
+                float cellSize = LotManager._ != null ? LotManager._.cellSize : 6f;
+                if (!TryGetPrefabLocalBounds(__result, out Bounds bounds)) return;
 
-                try
+                foreach (DoorFrontPlacement placement in placements)
                 {
-                    BuildingSets family = Assets._.GetBuildingSets(lu);
-                    if (family?.lod0Sets == null || lu.data.set == null || lu.data.set.Length == 0) return;
-                    int styleIndex = lu.data.set[0];
-                    if (styleIndex < 0 || styleIndex >= family.lod0Sets.Length) return;
-                    Set style = family.lod0Sets[styleIndex];
-
-                    int cell = Key(bd.x, bd.z);
-                    if (activeGroundCells == null || !activeGroundCells.Contains(cell)) return;
-                    byte originalRow = __result;
-                    byte chosenRow = originalRow;
-                    string rowDecision = "original row";
-                    if (activeEntrances != null && activeEntrances.TryGetValue(cell, out DoorCandidate entrance))
+                    if (PropTooLargeOrCloseToWall(__result, bounds, placement, lu, cellSize))
                     {
-                        if (entrance.generatedDoor == null && entrance.doorRow >= 0)
-                        {
-                            chosenRow = (byte)entrance.doorRow;
-                            rowDecision = "selected allowed native-door row";
-                        }
-                        else if (entrance.generatedDoor != null)
-                        {
-                            int doorless = FindDoorlessRow(lu, style, bd, chosenRow, activeUseGeometry);
-                            if (doorless >= 0)
-                            {
-                                chosenRow = (byte)doorless;
-                                rowDecision = "doorless row for custom entrance";
-                            }
-                        }
-                    }
-                    else
-                    {
-                        int adaptedRow = KeepStyleDoorWindows.Row(style, chosenRow);
-                        if (adaptedRow > 0)
-                        {
-                            chosenRow = (byte)adaptedRow;
-                            rowDecision = "style ground-row adaptation";
-                        }
-                    }
-
-                    if (HasForbiddenDoorFacing(lu, style, bd, chosenRow, activeUseGeometry, activeLog))
-                    {
-                        int doorless = FindDoorlessRow(lu, style, bd, chosenRow, activeUseGeometry);
-                        if (doorless >= 0)
-                        {
-                            chosenRow = (byte)doorless;
-                            rowDecision = "doorless row because this row has a door on a prohibited side";
-                            if (activeEntrances != null && activeEntrances.TryGetValue(cell, out DoorCandidate invalidated) &&
-                                invalidated.generatedDoor == null && activeLog?.Component(bd) is ComponentLog component &&
-                                component.invalidatedNativeCells.Add(cell))
-                            {
-                                component.selectedNative = Math.Max(0, component.selectedNative - 1);
-                                activeLog.Detail("building=" + component.number + " cell=" + Cell(bd) +
-                                    " decision=selected native entrance invalidated after forbidden side check");
-                            }
-                            activeLog?.Detail("building=" + (activeLog.Component(bd)?.number ?? 0) + " cell=" + Cell(bd) +
-                                " row=" + originalRow + "->" + chosenRow + " decision=replace entire section: at least one door faces a prohibited side");
-                        }
-                        else if (activeLog != null && RowHasAnyDoor(style, bd, chosenRow) &&
-                            activeLog.Component(bd) is ComponentLog component && component.doorlessFailureCells.Add(cell))
-                            activeLog.Detail("building=" + component.number + " cell=" + Cell(bd) + " row=" + chosenRow +
-                                " decision=unsafe door section retained: style has no detected doorless row");
-                    }
-
-                    __result = chosenRow;
-                    if (originalRow != __result && activeLog != null)
-                    {
-                        ComponentLog component = activeLog.Component(bd);
-                        if (component != null && component.changedCells.Add(cell))
-                        {
-                            component.changedRows++;
-                            if (RowHasAnyDoor(style, bd, originalRow)) component.replacedDoorRows++;
-                            activeLog.Detail("building=" + component.number + " cell=" + Cell(bd) + " shape=" + bd.shape +
-                                " rotationY=" + bd.rotationY + " row=" + originalRow + "->" + __result +
-                                " decision=change section row: " + rowDecision);
-                        }
+                        propSize = 0;
+                        __result = null;
+                        return;
                     }
                 }
-                catch (Exception)
-                {
-                }
-            }
-        }
-
-        [HarmonyPriority(Priority.Last)]
-        private static void Postfix(LotUnit lu, VPIGCatalog catalog, Func<Material, int> materialGroup,
-            VPIGLotRecord __result)
-        {
-            if (recordBuildLot != lu) return;
-            if (activeEntrances == null || catalog == null || __result?.blocks == null)
-            {
-                activeLog?.Detail("record phase skipped entrancesAvailable=" + (activeEntrances != null) +
-                    " catalogAvailable=" + (catalog != null) + " recordAvailable=" + (__result != null) +
-                    " blocksAvailable=" + (__result?.blocks != null));
-                return;
-            }
-            BuildingSets family = Assets._.GetBuildingSets(lu);
-            if (family?.lod0Sets == null || lu.data.set == null || lu.data.set.Length == 0) return;
-            int styleIndex = lu.data.set[0];
-            if (styleIndex < 0 || styleIndex >= family.lod0Sets.Length) return;
-            Set style = family.lod0Sets[styleIndex];
-            int blockCountBeforeDoorWork = __result.blocks.Count;
-            if (activeGroundCells != null && activeGroundCells.Count > 0)
-            {
-                activeLog?.Detail("record mesh rewrite disabled reason=synthetic face fill made sections transparent");
-            }
-            RemoveInvalidNativeDoors(lu, __result);
-            EnsureFallbackDoors(lu);
-            int generatedDoors = 0;
-            foreach (DoorCandidate candidate in activeEntrances.Values)
-            {
-                DoorTemplate template = candidate.generatedDoor;
-                if (template?.mesh == null || template.material == null) continue;
-                if (!catalogDoors.TryGetValue(catalog, out CatalogDoor catalogDoor) || catalogDoor.template != template)
-                {
-                    activeLog?.Detail("cell=" + Cell(candidate.block) + " fallback not added: door geometry unavailable in this catalog");
-                    continue;
-                }
-                int geometryId = catalogDoor.geometry;
-                int vertexCount = (int)catalog.Geometry(geometryId).vertexCount;
-                BlockData block = candidate.block;
-                Vector3 outward = SideOutward(lu.data, candidate.side).normalized;
-                LotTile tile = lu.GetTileAt(block.x, block.z);
-                VPIGBlockRecord wall = KeepStyleDoorSoup.At(__result, tile.position);
-                if (wall == null || outward.sqrMagnitude < 0.5f)
-                {
-                    activeLog?.Detail("cell=" + Cell(block) + " fallback not added: " + (wall == null ? "ground wall record not found" : "invalid outward direction"));
-                    continue;
-                }
-                Vector3 localOutward = KeepStyleDoorSoup.Local(wall, outward);
-                float front = FindWallFront(KeepStyleDoorSoup.Read(catalog, wall.lod0GeometryId), localOutward) + 0.04f;
-                Matrix4x4 placement = new Matrix4x4
-                {
-                    m00 = outward.z, m02 = outward.x, m11 = 1f,
-                    m20 = -outward.x, m22 = outward.z, m33 = 1f,
-                    m03 = wall.objectToWorld.m03 + outward.x * front,
-                    m13 = wall.objectToWorld.m13,
-                    m23 = wall.objectToWorld.m23 + outward.z * front
-                };
-                int material = materialGroup(template.material);
-                __result.blocks.Add(new VPIGBlockRecord
-                {
-                    lod0GeometryId = geometryId,
-                    lod1GeometryId = geometryId,
-                    lod0MaterialGroup = material,
-                    lod1MaterialGroup = material,
-                    lod0VertexCount = vertexCount,
-                    lod1VertexCount = vertexCount,
-                    objectToWorld = placement
-                });
-                generatedDoors++;
-                ComponentLog component = activeLog?.Component(block);
-                if (component != null) component.generatedDoors++;
-                activeLog?.Detail("building=" + (component?.number ?? 0) + " cell=" + Cell(block) + " side=" + SideName(candidate.side) + " surface=" + DescribeSurface(lu, block, candidate.side) + " result=fallback added geometry=" + geometryId + " front=" + front.ToString("F2"));
-            }
-            WriteDoorLog("record style=" + style.name + " blocks=" + blockCountBeforeDoorWork + "->" +
-                __result.blocks.Count + " generatedDoors=" + generatedDoors + " meshRewrite=disabled");
-        }
-
-        private static bool TryGetGroundBlock(LotUnit lot, VPIGBlockRecord record, out BlockData found)
-        {
-            found = default;
-            if (activeGroundCells == null || lot?.data?.blockData == null) return false;
-            float best = 1f;
-            bool matched = false;
-            foreach (BlockData block in lot.data.blockData)
-            {
-                int key = Key(block.x, block.z);
-                if (block.floorBLOCK != 0 || !activeGroundCells.Contains(key)) continue;
-                Vector3 position = lot.GetTileAt(block.x, block.z).position;
-                float dx = record.objectToWorld.m03 - position.x;
-                float dz = record.objectToWorld.m23 - position.z;
-                float dy = record.objectToWorld.m13 - position.y;
-                float distance = dx * dx + dz * dz;
-                if (distance >= best || Mathf.Abs(dy) >= 1f) continue;
-                best = distance;
-                found = block;
-                matched = true;
-            }
-            return matched;
-        }
-
-        private static int AllowedDoorDirections(LotUnit lot, VPIGBlockRecord record)
-        {
-            if (!TryGetGroundBlock(lot, record, out BlockData block) || activeAllowedSides == null ||
-                !activeAllowedSides.TryGetValue(Key(block.x, block.z), out List<int> sides)) return 0;
-            int mask = 0;
-            Quaternion inverse = Quaternion.Inverse(record.objectToWorld.rotation);
-            foreach (int side in sides)
-            {
-                Vector3 local = inverse * SideOutward(lot.data, side);
-                mask |= 1 << DirectionSide(local);
-            }
-            return mask;
-        }
-
-        private static GameObject DoorPrefabForRecord(LotUnit lot, Set style, VPIGBlockRecord record)
-        {
-            if (!TryGetGroundBlock(lot, record, out BlockData block)) return null;
-            byte row = LotManager.building.GetSubSet(lot, 0, block);
-            return style.GetSubSetOrNull(row, block.shape);
-        }
-
-        private static void EnsureFallbackDoors(LotUnit lot)
-        {
-            if (activeLog == null || activeEntrances == null) return;
-            if (activeAllowedSides == null) activeAllowedSides = new Dictionary<int, List<int>>();
-            foreach (ComponentLog component in activeLog.components)
-            {
-                int retained = component.keptDoorRecords + component.selectedNative;
-                if (retained > 0)
-                {
-                    activeLog.Detail("building=" + component.number + " fallback skipped: retained entrance sections=" + retained +
-                        " (doorRecords=" + component.keptDoorRecords + ", selectedNativeSections=" + component.selectedNative + ")");
-                    continue;
-                }
-
-                int target = Math.Max(1, (component.cells + 3) / 4);
-                if (fallbackDoorTemplate == null)
-                {
-                    activeLog.Detail("building=" + component.number + " fallback required target=" + target +
-                        " but fallback door template is unavailable");
-                    continue;
-                }
-
-                List<BlockData> componentBlocks = new List<BlockData>();
-                foreach (BlockData block in lot.data.blockData)
-                    if (block.floorBLOCK == 0 && activeLog.Component(block) == component)
-                        componentBlocks.Add(block);
-                List<BoundaryEdge> boundary = GetBoundary(componentBlocks);
-                List<DoorCandidate> candidates = GetCandidates(lot, boundary, activeLog);
-                List<DoorCandidate> unique = new List<DoorCandidate>();
-                foreach (DoorCandidate candidate in candidates)
-                {
-                    int index = unique.FindIndex(existing => SameCell(existing.block, candidate.block));
-                    if (index < 0) unique.Add(candidate);
-                    else if (candidate.street && !unique[index].street) unique[index] = candidate;
-                }
-
-                HashSet<int> used = new HashSet<int>();
-                foreach (DoorCandidate current in activeEntrances.Values)
-                    if (activeLog.Component(current.block) == component && current.generatedDoor != null)
-                        used.Add(Key(current.block.x, current.block.z));
-
-                activeLog.Detail("building=" + component.number + " no retained doors; groundSections=" + component.cells +
-                    " targetFallbackDoors=" + target + " existingFallbackDoors=" + used.Count +
-                    " allowedCandidateCells=" + unique.Count + " templateAvailable=true");
-
-                while (used.Count < target)
-                {
-                    DoorCandidate best = null;
-                    int bestDistance = int.MinValue;
-                    foreach (DoorCandidate candidate in unique)
-                    {
-                        int key = Key(candidate.block.x, candidate.block.z);
-                        if (used.Contains(key)) continue;
-                        int nearest = int.MaxValue;
-                        foreach (int usedKey in used)
-                        {
-                            int usedX = (usedKey >> 8) - 128;
-                            int usedZ = (usedKey & 255) - 128;
-                            nearest = Math.Min(nearest, Math.Abs(candidate.block.x - usedX) + Math.Abs(candidate.block.z - usedZ));
-                        }
-                        if (used.Count == 0) nearest = 0;
-                        if (best == null || nearest > bestDistance ||
-                            (nearest == bestDistance && candidate.street && !best.street))
-                        {
-                            best = candidate;
-                            bestDistance = nearest;
-                        }
-                    }
-                    if (best == null) break;
-
-                    int cell = Key(best.block.x, best.block.z);
-                    if (!activeEntrances.TryGetValue(cell, out DoorCandidate selected))
-                    {
-                        selected = best;
-                        selected.doorRow = LotManager.building.GetSubSet(lot, 0, selected.block);
-                        activeEntrances[cell] = selected;
-                    }
-                    if (selected.generatedDoor == null)
-                    {
-                        if (!component.invalidatedNativeCells.Contains(cell) && component.selectedNative > 0)
-                            component.selectedNative--;
-                        component.selectedFallback++;
-                        selected.generatedDoor = fallbackDoorTemplate;
-                        selected.doorRow = LotManager.building.GetSubSet(lot, 0, selected.block);
-                    }
-                    if (!activeAllowedSides.TryGetValue(cell, out List<int> sides))
-                        activeAllowedSides[cell] = sides = new List<int>();
-                    if (!sides.Contains(selected.side)) sides.Add(selected.side);
-                    used.Add(cell);
-                    activeLog.Detail("building=" + component.number + " cell=" + Cell(selected.block) + " side=" +
-                        SideName(selected.side) + " surface=" + DescribeSurface(lot, selected.block, selected.side) +
-                        " decision=add fallback to meet one-per-four-section target");
-                }
-
-                if (used.Count < target)
-                    activeLog.Detail("building=" + component.number + " fallback shortfall=" + (target - used.Count) +
-                        " because allowed candidate cells were exhausted");
-            }
-        }
-
-        private static void RemoveInvalidNativeDoors(LotUnit lot, VPIGLotRecord record)
-        {
-            if (record.doors == null || record.doorPoints == null || activeGroundCells == null) return;
-            List<int> removeBlocks = new List<int>();
-            for (int i = record.doors.Count - 1; i >= 0; i--)
-            {
-                if (i >= record.doorPoints.Count) continue;
-                Vector3 point = record.doorPoints[i];
-                BlockData nearest = default;
-                float best = 4.5f * 4.5f;
-                bool found = false;
-                foreach (BlockData block in lot.data.blockData)
-                {
-                    if (block.floorBLOCK != 0 || !activeGroundCells.Contains(Key(block.x, block.z))) continue;
-                    LotTile tile = lot.GetTileAt(block.x, block.z);
-                    if (Mathf.Abs(point.y - tile.position.y) >= 1f) continue;
-                    float dx = point.x - tile.position.x, dz = point.z - tile.position.z;
-                    float distance = dx * dx + dz * dz;
-                    if (distance < best) { best = distance; nearest = block; found = true; }
-                }
-                if (!found)
-                {
-                    activeLog?.Detail("doorRecord=" + record.doors[i] + " decision=unchanged: could not match to ground cell point=" + point);
-                    continue;
-                }
-                Vector3 centre = lot.GetTileAt(nearest.x, nearest.z).position;
-                Vector3 offset = Vector3.ProjectOnPlane(point - centre, Vector3.up);
-                int facing = -1;
-                float alignment = float.NegativeInfinity;
-                for (int side = 0; side < 4; side++)
-                {
-                    float dot = Vector3.Dot(offset, SideOutward(lot.data, side).normalized);
-                    if (dot > alignment) { alignment = dot; facing = side; }
-                }
-                int key = Key(nearest.x, nearest.z);
-                ComponentLog component = activeLog?.Component(nearest);
-                if (activeAllowedSides != null && activeAllowedSides.TryGetValue(key, out List<int> sides) && sides.Contains(facing))
-                {
-                    if (component != null) component.keptDoorRecords++;
-                    activeLog?.Detail("building=" + (component?.number ?? 0) + " cell=" + Cell(nearest) + " side=" + SideName(facing) + " surface=" + DescribeSurface(lot, nearest, facing) + " result=tagged door record kept");
-                    continue;
-                }
-                if (component != null) component.removedDoorRecords++;
-                activeLog?.Detail("building=" + (component?.number ?? 0) + " cell=" + Cell(nearest) + " side=" + SideName(facing) + " surface=" + DescribeSurface(lot, nearest, facing) + " result=tagged door record removed: side not allowed");
-                removeBlocks.Add(record.doors[i]);
-                record.doors.RemoveAt(i);
-                record.doorPoints.RemoveAt(i);
-            }
-            removeBlocks.Sort((a, b) => b.CompareTo(a));
-            foreach (int index in removeBlocks)
-            {
-                if (index < 0 || index >= record.blocks.Count) continue;
-                record.blocks.RemoveAt(index);
-                for (int i = 0; i < record.doors.Count; i++)
-                    if (record.doors[i] > index) record.doors[i]--;
-            }
-        }
-
-        internal static void PrepareDoorGeometry(VPIGCatalog catalog, Assets assets)
-        {
-            if (catalog == null || assets?.allBuildingSets == null) return;
-            if (fallbackDoorTemplate == null)
-            {
-                foreach (BuildingSets family in assets.allBuildingSets)
-                {
-                    if (family?.lod0Sets == null || (int)family.service != 0 || (int)family.estate != 2 ||
-                        (int)family.height != 2 || family.lod0Sets.Length < 2) continue;
-                    Set style = family.lod0Sets[1];
-                    if (style != null && string.IsNullOrEmpty(style.contentID))
-                        fallbackDoorTemplate = CreateDoorTemplate(style.material);
-                    if (fallbackDoorTemplate != null) break;
-                }
-                if (fallbackDoorTemplate == null)
-                    fallbackDoorTemplate = FindFallbackDoorTemplate(null, null);
-            }
-            if (fallbackDoorTemplate == null) return;
-            int geometry = catalog.GetOrAddGeometry(fallbackDoorTemplate.mesh, "Keep Style generated entrance door");
-            catalogDoors.Remove(catalog);
-            catalogDoors.Add(catalog, new CatalogDoor { geometry = geometry, template = fallbackDoorTemplate });
-        }
-
-        internal static void LogPlacedLotProp(object owner, GameObject prefab, Matrix4x4 matrix)
-        {
-            if (!(owner is LotUnit lot) || prefab == null || !placedPropLogs.TryGetValue(lot, out PlacedPropLogState state) || state.logged >= 300)
-                return;
-            Vector3 position = new Vector3(matrix.m03, matrix.m13, matrix.m23);
-            string locations = DescribePropWallLocations(lot, position);
-            if (string.IsNullOrEmpty(locations))
-                locations = DescribeNearestPropWallLocation(lot, position);
-
-            string propTypes = "unknown";
-            List<PropDefinition> definitions = PropsLibrary._?.allProps;
-            if (definitions != null)
-                foreach (PropDefinition definition in definitions)
-                    if (definition?.prefab == prefab && definition.propTypes != null)
-                    {
-                        propTypes = string.Join(",", definition.propTypes);
-                        break;
-                    }
-
-            state.logged++;
-            WriteDoorLog("lot=" + lot.data.lotIndex + " placed-prop name=" + prefab.name +
-                " mesh=" + (prefab.GetComponent<MeshFilter>()?.sharedMesh != null ? prefab.GetComponent<MeshFilter>().sharedMesh.name : "-") +
-                " types=" + propTypes + " position=" + position.ToString("F2") + " wallLocations=" + locations);
-        }
-
-        private static void LogSelectedSectionPropMetadata(LotUnit lot, Set style)
-        {
-            if (lot?.data?.blockData == null || style == null) return;
-            HashSet<int> seenPrefabs = new HashSet<int>();
-            VPIGCatalog catalog = VPIGBuildingManager.Catalog();
-            int inspected = 0;
-            int withNamedProps = 0;
-            foreach (BlockData block in lot.data.blockData)
-            {
-                byte subset = LotManager.building.GetSubSet(lot, block.floorBLOCK, block);
-                GameObject prefab = style.GetSubSetOrNull(subset, block.shape);
-                if (prefab == null || !seenPrefabs.Add(prefab.GetInstanceID())) continue;
-                inspected++;
-
-                PropObject[] authoredObjects = prefab.GetComponentsInChildren<PropObject>(true);
-                PropUnit[] catalogProps = catalog != null ? catalog.PropMetadata(prefab) : null;
-                if (authoredObjects.Length > 0 || (catalogProps != null && catalogProps.Length > 0)) withNamedProps++;
-
-                StringBuilder line = new StringBuilder("lot=").Append(lot.data.lotIndex)
-                    .Append(" section-prop-prefab style=").Append(style.name)
-                    .Append(" subset=").Append(subset).Append(" shape=").Append(block.shape)
-                    .Append(" prefab=").Append(prefab.name)
-                    .Append(" authoredPropObjects=").Append(authoredObjects.Length)
-                    .Append(" catalogPropMetadata=").Append(catalogProps != null ? catalogProps.Length : 0);
-                foreach (PropObject prop in authoredObjects)
-                {
-                    if (prop == null) continue;
-                    line.Append(" | object=").Append(TransformPath(prop.transform))
-                        .Append(" type=").Append(prop.propType)
-                        .Append(" space=").Append(prop.space)
-                        .Append(" localPosition=").Append(prop.transform.localPosition.ToString("F2"));
-                }
-                if (catalogProps != null)
-                    foreach (PropUnit prop in catalogProps)
-                        line.Append(" | catalog type=").Append(prop.propType)
-                            .Append(" space=").Append(prop.space)
-                            .Append(" localPosition=").Append(prop.position.ToString("F2"));
-                WriteDoorLog(line.ToString());
-            }
-            WriteDoorLog("lot=" + lot.data.lotIndex + " section-prop-prefabs inspected=" + inspected +
-                " prefabsWithProps=" + withNamedProps + " style=" + style.name);
-        }
-
-        private static string TransformPath(Transform item)
-        {
-            if (item == null) return "-";
-            string path = item.name;
-            for (Transform parent = item.parent; parent != null; parent = parent.parent)
-                path = parent.name + "/" + path;
-            return path;
-        }
-
-        private static string DescribeNearestPropWallLocation(LotUnit lot, Vector3 position)
-        {
-            if (lot?.data?.blockData == null) return "relation=no-ground-sections";
-            BlockData nearestBlock = default(BlockData);
-            LotTile nearestTile = default(LotTile);
-            float nearestDistance = float.MaxValue;
-            bool found = false;
-            foreach (BlockData block in lot.data.blockData)
-            {
-                if (block.floorBLOCK != 0) continue;
-                LotTile tile = lot.GetTileAt(block.x, block.z);
-                if (!tile.exists) continue;
-                float distance = (tile.position - position).sqrMagnitude;
-                if (distance >= nearestDistance) continue;
-                nearestDistance = distance;
-                nearestBlock = block;
-                nearestTile = tile;
-                found = true;
-            }
-            if (!found) return "relation=no-ground-sections";
-
-            Vector3 delta = position - nearestTile.position;
-            float alongX = Vector3.Dot(delta, lot.data.moveX.normalized);
-            float alongZ = Vector3.Dot(delta, lot.data.moveZ.normalized);
-            string side = Mathf.Abs(alongX) > Mathf.Abs(alongZ)
-                ? (alongX < 0f ? "x-" : "x+")
-                : (alongZ < 0f ? "z-" : "z+");
-            return "cell=" + Cell(nearestBlock) + "/side=" + side + "/relation=nearest-ground-cell" +
-                "/planarDistance=" + Mathf.Sqrt(nearestDistance).ToString("F2") + "/verticalOffset=" + delta.y.ToString("F2");
-        }
-
-        private static string DescribePropWallLocations(LotUnit lot, Vector3 position)
-        {
-            if (lot?.data?.blockData == null) return string.Empty;
-            float cellSize = LotManager._ != null ? LotManager._.cellSize : 6f;
-            float halfCell = cellSize * 0.5f;
-            Vector3 axisX = lot.data.moveX.normalized;
-            Vector3 axisZ = lot.data.moveZ.normalized;
-            int[] dx = { 0, 0, -1, 1 };
-            int[] dz = { -1, 1, 0, 0 };
-            HashSet<string> locations = new HashSet<string>();
-            foreach (BlockData block in lot.data.blockData)
-            {
-                if (block.floorBLOCK != 0) continue;
-                LotTile tile = lot.GetTileAt(block.x, block.z);
-                if (!tile.exists) continue;
-                Vector3 delta = position - tile.position;
-                float alongX = Vector3.Dot(delta, axisX);
-                float alongZ = Vector3.Dot(delta, axisZ);
-                if (Mathf.Abs(delta.y) <= 5f && Mathf.Abs(alongX) <= halfCell + 0.75f && Mathf.Abs(alongZ) <= halfCell + 0.75f)
-                {
-                    if (Mathf.Abs(alongZ) >= halfCell - 1.5f)
-                        locations.Add("cell=" + Cell(block) + "/side=" + (alongZ < 0f ? "z-" : "z+") + "/relation=attached-to-cell");
-                    if (Mathf.Abs(alongX) >= halfCell - 1.5f)
-                        locations.Add("cell=" + Cell(block) + "/side=" + (alongX < 0f ? "x-" : "x+") + "/relation=attached-to-cell");
-                }
-
-                for (int side = 0; side < 4; side++)
-                {
-                    LotTile adjacent = lot.GetTileAt(block.x + dx[side], block.z + dz[side]);
-                    Vector3 outward = lot.data.moveX * dx[side] + lot.data.moveZ * dz[side];
-                    if (outward.sqrMagnitude < 0.001f) continue;
-                    Vector3 frontage = adjacent.exists
-                        ? adjacent.position
-                        : tile.position + outward.normalized * cellSize;
-                    Vector3 frontageDelta = position - frontage;
-                    if (Mathf.Abs(frontageDelta.y) <= 5f &&
-                        Mathf.Abs(Vector3.Dot(frontageDelta, axisX)) <= halfCell + 0.75f &&
-                        Mathf.Abs(Vector3.Dot(frontageDelta, axisZ)) <= halfCell + 0.75f)
-                        locations.Add("cell=" + Cell(block) + "/side=" + SideName(side) + "/relation=frontage-cell");
-                }
-                if (locations.Count >= 8) break;
-            }
-            if (locations.Count == 0) return string.Empty;
-            StringBuilder result = new StringBuilder();
-            foreach (string location in locations)
-            {
-                if (result.Length > 0) result.Append(';');
-                result.Append(location);
-            }
-            return result.ToString();
-        }
-
-        internal static void WriteDoorLog(string message)
-        {
-            try
-            {
-                string folder = KeepStyleMod.Instance?.DoorLogFolder;
-                if (string.IsNullOrEmpty(folder)) return;
-                Directory.CreateDirectory(folder);
-                File.AppendAllText(Path.Combine(folder, "KeepStyle.log"),
-                    DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + Environment.NewLine);
-            }
-            catch (Exception)
-            {
             }
         }
 
@@ -831,393 +110,291 @@ namespace KeepStyle
                 string folder = KeepStyleMod.Instance?.DoorLogFolder;
                 if (string.IsNullOrEmpty(folder)) return;
                 Directory.CreateDirectory(folder);
-                File.WriteAllText(Path.Combine(folder, "KeepStyle.log"),
-                    DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff") + " Keep Style session started (UTC)" + Environment.NewLine);
+                File.WriteAllText(Path.Combine(folder, "KeepStyle.log"), string.Empty);
             }
-            catch (Exception)
-            {
-            }
+            catch (Exception) { }
         }
 
-        private static string Cell(BlockData block) => "(" + block.x + "," + block.z + ")";
-
-        private static string SideName(int side)
-        {
-            switch (side)
-            {
-                case 0: return "z-";
-                case 1: return "z+";
-                case 2: return "x-";
-                case 3: return "x+";
-                default: return "unknown";
-            }
-        }
-
-        private static string DescribeSurface(LotUnit lot, BlockData block, int side)
+        internal static void WriteLog(string message)
         {
             try
             {
-            int[] dx = { 0, 0, -1, 1 };
-            int[] dz = { -1, 1, 0, 0 };
-            if (side < 0 || side >= 4) return "unknown";
-            LotTile adjacent = lot.GetTileAt(block.x + dx[side], block.z + dz[side]);
-            if (adjacent.exists) return ((TileType)adjacent.type) + "(" + adjacent.type + ")";
-            Vector3 outward = lot.data.moveX * dx[side] + lot.data.moveZ * dz[side];
-            if (outward.sqrMagnitude < 0.001f) return "lot edge; invalid direction";
-            Vector3 centre = lot.GetTileAt(block.x, block.z).position;
-            bool road = RoadAtLotEdge(centre, outward, out bool detected, out float gap, out float directLimit);
-            return "lot edge; roadDetected=" + detected + " gapFromProbeStart=" + gap.ToString("F2") +
-                " directLimit=" + directLimit.ToString("F2") + " accepted=" + road;
-            }
-            catch (Exception exception) { return "surface lookup failed: " + exception.Message; }
-        }
-
-        private static void LogDoorSides(DoorDecisionLog log, ComponentLog component, LotUnit lot, BlockData block, SGBlockExtras extras)
-        {
-            if (extras?.doors == null) return;
-            for (int i = 0; i < extras.doors.Length; i++)
-            {
-                if (extras.doors[i] == null || extras.hinges == null || i >= extras.hinges.Length)
+                string folder = KeepStyleMod.Instance?.DoorLogFolder;
+                if (string.IsNullOrEmpty(folder)) return;
+                Directory.CreateDirectory(folder);
+                if (string.IsNullOrEmpty(message))
                 {
-                    log.Detail("building=" + component.number + " cell=" + Cell(block) + " door=" + i + " direction=unknown: missing mesh or hinge");
-                    continue;
+                    File.AppendAllText(Path.Combine(folder, "KeepStyle.log"), Environment.NewLine);
+                    return;
                 }
-                int localSide = DirectionSide(extras.hinges[i] + extras.doors[i].bounds.center);
-                Quaternion rotation = lot.data.lotRotation * Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f);
-                int side = -1;
-                for (int j = 0; j < 4; j++)
-                    if (DirectionSide(Quaternion.Inverse(rotation) * SideOutward(lot.data, j)) == localSide) { side = j; break; }
-                log.Detail("building=" + component.number + " cell=" + Cell(block) + " door=" + i + " side=" + SideName(side) + " surface=" + DescribeSurface(lot, block, side));
+                File.AppendAllText(Path.Combine(folder, "KeepStyle.log"),
+                    DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + Environment.NewLine);
             }
+            catch (Exception) { }
         }
 
-        private static void FlushDecisionLog(DoorDecisionLog log, Exception error)
+        [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.ConstructBlockData))]
+        private static class ConstructionStartPatch
         {
-            StringBuilder output = new StringBuilder();
-            output.Append("door decisions lot=").Append(log.lot).Append(" style=").Append(log.style)
-                .Append(" isolatedBuildings=").Append(log.totalComponents);
-            if (error != null) output.Append(" error=").Append(error);
-            foreach (ComponentLog component in log.components)
-                output.Append("\n  building=").Append(component.number).Append(" groundSections=").Append(component.cells)
-                    .Append(" currentRowDetectedSections=").Append(component.currentRowDetectedSections).Append(" taggedDoorRecords=").Append(component.taggedDoors)
-                    .Append(" replacedRows=").Append(component.changedRows).Append(" replacedDoorRows=").Append(component.replacedDoorRows)
-                    .Append(" selectedStyleSections=").Append(component.selectedNative).Append(" selectedFallback=").Append(component.selectedFallback)
-                    .Append(" keptDoorRecords=").Append(component.keptDoorRecords).Append(" removedDoorRecords=").Append(component.removedDoorRecords)
-                    .Append(" addedFallbackDoors=").Append(component.generatedDoors);
-            foreach (string detail in log.details) output.Append("\n    ").Append(detail);
-            if (log.omitted > 0) output.Append("\n    details omitted=").Append(log.omitted);
-            WriteDoorLog(output.ToString());
-        }
-
-        private static List<List<BlockData>> GetGroundComponents(LotUnit lot)
-        {
-            Dictionary<int, BlockData> blocks = new Dictionary<int, BlockData>();
-            foreach (BlockData block in lot.data.blockData)
+            [HarmonyPriority(Priority.Last)]
+            private static bool Prefix(LotBuilding __instance, LotUnit lu)
             {
-                if (block.floorBLOCK != 0) continue;
-                LotTile tile = lot.GetTileAt(block.x, block.z);
-                if (tile.exists && tile.type == 0) blocks[Key(block.x, block.z)] = block;
-            }
-
-            List<List<BlockData>> result = new List<List<BlockData>>();
-            HashSet<int> visited = new HashSet<int>();
-            foreach (KeyValuePair<int, BlockData> pair in blocks)
-            {
-                if (!visited.Add(pair.Key)) continue;
-                List<BlockData> component = new List<BlockData>();
-                Queue<BlockData> pending = new Queue<BlockData>();
-                pending.Enqueue(pair.Value);
-                while (pending.Count > 0)
+                if (lu?.data == null || (lu.data.state != LotState.Constructing && lu.data.state != LotState.Upgrading))
                 {
-                    BlockData block = pending.Dequeue();
-                    component.Add(block);
-                    Add(block.x - 1, block.z);
-                    Add(block.x + 1, block.z);
-                    Add(block.x, block.z - 1);
-                    Add(block.x, block.z + 1);
+                    if (lu != null) plans.Remove(lu);
+                    return true;
                 }
-                result.Add(component);
-
-                void Add(int x, int z)
+                if (KeepStyleMod.Instance?.settings?.fixEntrances != true)
                 {
-                    int key = Key(x, z);
-                    if (blocks.TryGetValue(key, out BlockData next) && visited.Add(key)) pending.Enqueue(next);
+                    plans.Remove(lu);
+                    return true;
                 }
-            }
-            return result;
-        }
 
-        private static int Key(int x, int z) => ((x + 128) << 8) | (z + 128);
-
-        private static int BoundaryDirectionKey(BlockData block, int side) => (Key(block.x, block.z) << 2) | side;
-
-        private static bool ContainsBlock(List<BlockData> component, BlockData block) => component.Exists(candidate => SameCell(candidate, block));
-
-        private static bool SameCell(BlockData left, BlockData right) => left.x == right.x && left.z == right.z;
-
-        private static List<BoundaryEdge> GetBoundary(List<BlockData> component)
-        {
-            HashSet<int> occupied = new HashSet<int>();
-            foreach (BlockData block in component) occupied.Add(Key(block.x, block.z));
-            List<BoundaryEdge> result = new List<BoundaryEdge>();
-            int[] dxs = { 0, 0, -1, 1 };
-            int[] dzs = { -1, 1, 0, 0 };
-            foreach (BlockData block in component)
-            {
-                for (int side = 0; side < 4; side++)
+                // Copy the game's ConstructBlockData sequence. Keep Style's own
+                // post-PickStyles hook is called explicitly because this prefix
+                // skips the original method body and its transpiler.
+                __instance.UpdateAllTileShapes(lu);
+                bool changedTiles = false;
+                for (int x = 0; x < lu.data.xSize; x++)
+                for (int z = 0; z < lu.data.zSize; z++)
                 {
-                    if (occupied.Contains(Key(block.x + dxs[side], block.z + dzs[side]))) continue;
-                    BoundaryEdge edge = new BoundaryEdge { block = block, side = side };
-                    if (side == 0) { edge.ax = block.x; edge.az = block.z; edge.bx = block.x + 1; edge.bz = block.z; }
-                    else if (side == 1) { edge.ax = block.x; edge.az = block.z + 1; edge.bx = block.x + 1; edge.bz = block.z + 1; }
-                    else if (side == 2) { edge.ax = block.x; edge.az = block.z; edge.bx = block.x; edge.bz = block.z + 1; }
-                    else { edge.ax = block.x + 1; edge.az = block.z; edge.bx = block.x + 1; edge.bz = block.z + 1; }
-                    result.Add(edge);
+                    LotTile tile = lu.data.grid[x, z];
+                    if (!tile.exists || tile.type != 0) continue;
+                    int level = tile.level;
+                    while (level >= 0 && tile.shape[level] == 5) level--;
+                    if (level == tile.level) continue;
+                    changedTiles = true;
+                    if (level < 0) lu.SetTileType(tile, TileType.Free, userSet: false, overrideUser: true, 0);
+                    else lu.data.grid[x, z].level = (byte)level;
                 }
-            }
-            return result;
-        }
+                if (changedTiles) __instance.UpdateAllTileShapes(lu);
+                if (lu.isHouse || lu.rci == RCI.S) __instance.SetBuildingEntrance(lu);
+                __instance.PickStyles(lu, Utils.ToV2Int(lu.lotSpline.GetPoint(0).position));
+                try { KeepStyleMod.Instance?.ApplyStyleAfterOriginalPick(lu); }
+                catch (Exception) { }
+                lu.data.blockData = __instance.BlockDataOf(lu);
+                lu.data.SetOccupants(LotBuilding.CountInhabitedBlocks(lu, lu.estate, lu.data.floorsReal));
 
-        private static List<DoorCandidate> GetCandidates(LotUnit lot, List<BoundaryEdge> boundary, DoorDecisionLog log)
-        {
-            List<DoorCandidate> result = new List<DoorCandidate>();
-            for (int i = 0; i < boundary.Count; i++)
-            {
-                BoundaryEdge edge = boundary[i];
-                int edgeKey = BoundaryDirectionKey(edge.block, edge.side);
-                bool allowed = IsAllowedDoorSide(lot, edge.block, edge.side, log, out string surface, out bool street);
-                if (log == null || log.roadEdgeChecks.Add(edgeKey))
-                    log?.Detail("building=" + (log.Component(edge.block)?.number ?? 0) +
-                        " cell=" + Cell(edge.block) + " side=" + SideName(edge.side) +
-                        " surface=" + surface + " decision=" + (allowed ? "allow entrance frontage" : "reject entrance frontage"));
-                if (allowed)
-                    result.Add(new DoorCandidate { block = edge.block, side = edge.side, street = street, boundaryEdge = i });
-            }
-            return result;
-        }
-
-        private static bool IsAllowedDoorSide(LotUnit lot, BlockData block, int side, DoorDecisionLog log,
-            out string surface, out bool street)
-        {
-            street = false;
-            int[] dxs = { 0, 0, -1, 1 };
-            int[] dzs = { -1, 1, 0, 0 };
-            if (lot == null || lot.data == null || side < 0 || side >= 4)
-            {
-                surface = "unknown";
+                try
+                {
+                    plans.Remove(lu);
+                    plans.Add(lu, BuildPlan(lu, __instance));
+                }
+                catch (Exception)
+                {
+                    plans.Remove(lu);
+                }
                 return false;
             }
-
-            int key = BoundaryDirectionKey(block, side);
-            if (log != null && log.sideDecisions.TryGetValue(key, out SideDecision cached))
-            {
-                surface = cached.surface;
-                street = cached.street;
-                return cached.allowed;
-            }
-
-            LotTile adjacent = lot.GetTileAt(block.x + dxs[side], block.z + dzs[side]);
-            LotTile tile = lot.GetTileAt(block.x, block.z);
-            Vector3 outward = lot.data.moveX * dxs[side] + lot.data.moveZ * dzs[side];
-            float cellSize = LotManager._ != null ? LotManager._.cellSize : 6f;
-            Vector3 frontagePosition = adjacent.exists
-                ? adjacent.position
-                : tile.position + (outward.sqrMagnitude > 0.001f ? outward.normalized * cellSize : Vector3.zero);
-            bool park = Parks._ != null && Parks._.InBorder(frontagePosition);
-            bool propPresent = HasBlockingPropInCell(lot, frontagePosition);
-
-            bool allowed;
-            if (park)
-            {
-                allowed = false;
-                surface = "park cell" + (adjacent.exists ? " tileType=" + (TileType)adjacent.type : " outside lot");
-            }
-            else if (propPresent)
-            {
-                allowed = false;
-                surface = "prop occupies frontage cell" + (adjacent.exists ? " tileType=" + (TileType)adjacent.type : " outside lot");
-            }
-            else if (adjacent.exists)
-            {
-                TileType type = (TileType)adjacent.type;
-                allowed = type == TileType.ParkingSlot || type == TileType.ParkingAccess || type == TileType.WalkingAccess;
-                surface = type + "(" + adjacent.type + ")";
-            }
-            else
-            {
-                if (outward.sqrMagnitude < 0.001f)
-                {
-                    allowed = false;
-                    surface = "lot edge; roadCheck=skipped; invalid outward vector";
-                }
-                else
-                {
-                    bool road = RoadAtLotEdge(tile.position, outward, out bool detected, out float gap, out float directLimit);
-                    allowed = road;
-                    street = road;
-                    surface = "lot edge; roadDetected=" + detected + " gapFromProbeStart=" + gap.ToString("F2") +
-                        " directLimit=" + directLimit.ToString("F2");
-                }
-            }
-
-            surface = "park=" + park + " propPresent=" + propPresent + " " + surface;
-            if (log != null) log.sideDecisions[key] = new SideDecision { allowed = allowed, street = street, surface = surface };
-            return allowed;
         }
 
-        private static bool HasBlockingPropInCell(LotUnit lot, Vector3 cellCentre)
+        [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.GetSubSet))]
+        private static class ConstructionSectionPatch
         {
-            float cellSize = LotManager._ != null ? LotManager._.cellSize : 6f;
-            Vector3 axisX = lot.data.moveX.normalized;
-            Vector3 axisZ = lot.data.moveZ.normalized;
-            float halfCell = cellSize * 0.5f;
-
-            bool InCell(Vector3 position)
+            [HarmonyPriority(Priority.First)]
+            private static bool Prefix(LotBuilding __instance, LotUnit lu, int floorBLOCK, BlockData bd, ref byte __result)
             {
-                Vector3 delta = position - cellCentre;
-                if (Mathf.Abs(delta.y) > Mathf.Max(1.5f, cellSize * 0.25f)) return false;
-                delta.y = 0f;
-                return Mathf.Abs(Vector3.Dot(delta, axisX)) <= halfCell &&
-                    Mathf.Abs(Vector3.Dot(delta, axisZ)) <= halfCell;
-            }
+                if (__instance == null || lu?.data == null) return true;
 
-            if (DataManager._?.allProps != null)
-            {
-                foreach (PropEntry prop in DataManager._.allProps)
-                    if (prop.go != null && InCell(prop.data.position)) return true;
-            }
+                // Copy of the game's LotBuilding.GetSubSet selection logic.
+                int roofFloorBLOCK = __instance.GetRoofFloorBLOCK(lu, lu.isHouse);
+                LotTile tileAt = lu.GetTileAt(bd.x, bd.z);
+                byte result = (byte)((floorBLOCK == 0)
+                    ? lu.data.set[4]
+                    : ((bd.roof > 0)
+                        ? lu.data.set[1]
+                        : ((floorBLOCK == roofFloorBLOCK - 1)
+                            ? lu.data.set[2]
+                            : ((lu.data.set[6] == 1 && floorBLOCK == Mathf.RoundToInt(roofFloorBLOCK / 2))
+                                ? lu.data.set[5]
+                                : ((lu.data.set[6] != 2 || !Utils.IsEven(floorBLOCK))
+                                    ? lu.data.set[3]
+                                    : lu.data.set[5])))));
 
-            if (lot.pus != null)
-            {
-                foreach (PropUnit prop in lot.pus)
+                if (lu.isHouse)
+                    result = !tileAt.buildingEntrance
+                        ? (byte)Utils.ToV2Int(tileAt.position).GetDeterministicR(0, 4)
+                        : HouseEntranceSection(tileAt);
+                if (lu.rci == RCI.S)
+                    result = (byte)(floorBLOCK == 0
+                        ? (!tileAt.buildingEntrance ? lu.data.set[4] : Set.ServiceEntranceSubSet)
+                        : (bd.roof <= 0 ? lu.data.set[3] : lu.data.set[1]));
+
+                if (floorBLOCK == 0 &&
+                    (lu.data.state == LotState.Constructing || lu.data.state == LotState.Upgrading) &&
+                    plans.TryGetValue(lu, out ConstructionPlan plan) &&
+                    plan.rowOverrides.TryGetValue(Key(bd.x, bd.z), out byte overrideRow))
                 {
-                    if (prop.propType == PropType.Roof || prop.propType == PropType.Balcony ||
-                        prop.propType == PropType.Facade || prop.propType == PropType.BrandSign ||
-                        prop.propType == PropType.Smoke || prop.propType == PropType.CarSlot) continue;
-                    if (InCell(prop.position)) return true;
+                    byte gameRow = result;
+                    result = overrideRow;
+                    int key = Key(bd.x, bd.z);
+                    if (plan.loggedAppliedRowOverrides.Add(key))
+                        WriteLog("subset-override lot=" + lu.data.lotIndex + " cell=" + bd.x + "," + bd.z +
+                            " floor=" + floorBLOCK + " gameRow=" + gameRow + " appliedRow=" + overrideRow +
+                            " state=" + lu.data.state + " style=" + plan.style?.name);
                 }
+
+                __result = result;
+                return false;
             }
-            return false;
         }
 
-        private static bool HasForbiddenDoorFacing(LotUnit lot, Set style, BlockData block, int row,
-            bool useGeometry, DoorDecisionLog log)
+        [HarmonyPatch(typeof(VPIGCatalog), nameof(VPIGCatalog.Build))]
+        private static class SetADoorCatalogPatch
         {
-            bool forbidden = false;
-            for (int side = 0; side < 4; side++)
+            private static void Prefix(Assets assets)
             {
-                bool doorFacing = RowHasDoorFacing(lot, style, block, side, row, useGeometry);
-                bool allowed = IsAllowedDoorSide(lot, block, side, log, out string surface, out _);
-                GameObject prefab = style.GetSubSetOrNull(row, block.shape);
-                log?.Detail("building=" + (log.Component(block)?.number ?? 0) + " cell=" + Cell(block) +
-                    " shape=" + block.shape + " rotationY=" + block.rotationY + " prefab=" + (prefab == null ? "<null>" : prefab.name) +
-                    " row=" + row + " side=" + SideName(side) + " doorFacing=" + doorFacing + " surface=" + surface +
-                    " decision=" + (!doorFacing ? "no door here" : allowed ? "door side allowed" : "door side prohibited; replace section"));
-                if (doorFacing && !allowed) forbidden = true;
+                try { AddSetADoorMeshesToCatalogSources(assets); }
+                catch (Exception) { }
             }
-            return forbidden;
         }
 
-        private static bool RoadAtLotEdge(Vector3 tileCentre, Vector3 outward, out bool detected, out float gap, out float directLimit)
+        [HarmonyPatch(typeof(VPIGBuildingRecordBuilder), nameof(VPIGBuildingRecordBuilder.Build))]
+        private static class SetADoorRecordPatch
         {
-            float cellSize = LotManager._ != null ? LotManager._.cellSize : 0f;
-            directLimit = cellSize;
-            detected = LotGrid.RoadAhead(tileCentre + outward * 0.5f, outward.normalized, out gap);
-            return detected && gap <= directLimit;
+            private static void Postfix(LotUnit lu, VPIGCatalog catalog, ref VPIGLotRecord __result)
+            {
+                try { RemoveSetADoorsNotFacingOutside(lu, catalog, __result); }
+                catch (Exception) { }
+            }
         }
 
-        private static List<DoorCandidate> SelectEntrances(LotUnit lot, Set style,
-            List<DoorCandidate> candidates, List<BoundaryEdge> boundary, DoorTemplate fallbackDoor,
-            DoorDecisionLog log, ComponentLog componentLog, bool useGeometry)
+        private static void AddSetADoorMeshesToCatalogSources(Assets assets)
         {
-            List<DoorCandidate> selected = new List<DoorCandidate>();
-            if (boundary.Count == 0) return selected;
-
-            HashSet<int> allowedBoundarySides = new HashSet<int>();
-            foreach (DoorCandidate candidate in candidates)
-                allowedBoundarySides.Add(BoundaryDirectionKey(candidate.block, candidate.side));
-            foreach (BoundaryEdge edge in boundary)
+            if (assets?.allBuildingSets == null) return;
+            if (setADoorPairMesh == null) setADoorPairMesh = BuildSetADoorPairMesh(1.5f);
+            if (setADoorPairG1Mesh == null) setADoorPairG1Mesh = BuildSetADoorPairMesh(1f);
+            HashSet<GameObject> visited = new HashSet<GameObject>();
+            foreach (BuildingSets family in assets.allBuildingSets)
             {
-                if (allowedBoundarySides.Contains(BoundaryDirectionKey(edge.block, edge.side))) continue;
-                byte row = LotManager.building.GetSubSet(lot, 0, edge.block);
-                if (!RowHasDoorFacing(lot, style, edge.block, edge.side, row, useGeometry)) continue;
-                log.Detail("building=" + componentLog.number + " cell=" + Cell(edge.block) +
-                    " side=" + SideName(edge.side) + " row=" + row + " surface=" + DescribeSurface(lot, edge.block, edge.side) +
-                    " decision=current style row has door on prohibited side");
-            }
-
-            List<DoorCandidate> native = new List<DoorCandidate>();
-            foreach (DoorCandidate candidate in candidates)
-            {
-                byte currentRow = LotManager.building.GetSubSet(lot, 0, candidate.block);
-                candidate.doorRow = FindDoorRow(lot, style, candidate.block, candidate.side, currentRow, useGeometry);
-                if (candidate.doorRow >= 0)
+                if (family?.lod0Sets == null) continue;
+                foreach (Set style in family.lod0Sets)
                 {
-                    native.Add(candidate);
-                    log.Detail("building=" + componentLog.number + " cell=" + Cell(candidate.block) +
-                        " side=" + SideName(candidate.side) + " row=" + currentRow + "->" + candidate.doorRow +
-                        " decision=style door candidate faces allowed edge");
-                }
-                else
-                {
-                    log.Detail("building=" + componentLog.number + " cell=" + Cell(candidate.block) +
-                        " side=" + SideName(candidate.side) + " row=" + currentRow +
-                        " decision=no door facing allowed edge in any row; detection=" + (useGeometry ? "geometry" : "SGBlockExtras"));
-                }
-            }
-
-            if (native.Count > 0)
-            {
-                foreach (DoorCandidate candidate in native)
-                {
-                    if (!selected.Exists(existing => SameCell(existing.block, candidate.block))) selected.Add(candidate);
-                }
-                log.Detail("building=" + componentLog.number + " detectedDoorFacingSides=" + native.Count +
-                    " detectedDoorSectionCells=" + selected.Count + " decision=selected detected style-door cells");
-            }
-            else if (fallbackDoor != null && candidates.Count > 0)
-            {
-                DoorCandidate candidate = candidates.Find(item => item.street) ?? candidates[0];
-                candidate.generatedDoor = fallbackDoor;
-                candidate.doorRow = LotManager.building.GetSubSet(lot, 0, candidate.block);
-                selected.Add(candidate);
-                log.Detail("building=" + componentLog.number +
-                    " detectedDoorFacingSides=0 decision=one initial fallback; no tagged or geometric door faces an allowed edge");
-            }
-            return selected;
-        }
-
-        private static DoorTemplate FindFallbackDoorTemplate(Set preferred, BuildingSets family)
-        {
-            DoorTemplate result = CreateDoorTemplate(preferred?.material);
-            if (result != null) return result;
-            if (family?.lod0Sets != null)
-                foreach (Set set in family.lod0Sets)
-                {
-                    result = CreateDoorTemplate(set?.material);
-                    if (result != null) return result;
-                }
-            BuildingSets[] all = Assets._?.allBuildingSets;
-            if (all != null)
-                foreach (BuildingSets buildingFamily in all)
-                {
-                    if (buildingFamily?.lod0Sets == null) continue;
-                    foreach (Set set in buildingFamily.lod0Sets)
+                    if (!IsSetAStyle(style)) continue;
+                    for (int subset = 0; subset < Set.SubSetCount; subset++)
                     {
-                        result = CreateDoorTemplate(set?.material);
-                        if (result != null) return result;
+                        GameObject[] prefabs = style.GetSubSetArray(subset);
+                        if (prefabs == null) continue;
+                        foreach (GameObject prefab in prefabs)
+                        {
+                            if (!IsSetACustomDoorTarget(prefab) || !visited.Add(prefab)) continue;
+                            SGBlockExtras extras = prefab.GetComponent<SGBlockExtras>() ?? prefab.AddComponent<SGBlockExtras>();
+                            Mesh doorMesh = string.Equals(prefab.name, "G1I", StringComparison.Ordinal)
+                                ? setADoorPairG1Mesh : setADoorPairMesh;
+                            Mesh[] oldDoors = extras.doors ?? Array.Empty<Mesh>();
+                            bool alreadyAdded = Array.Exists(oldDoors, mesh => mesh == doorMesh);
+                            if (alreadyAdded) continue;
+                            Vector3[] oldHinges = extras.hinges ?? Array.Empty<Vector3>();
+                            Mesh[] newDoors = new Mesh[oldDoors.Length + 1];
+                            Vector3[] newHinges = new Vector3[oldDoors.Length + 1];
+                            Array.Copy(oldDoors, newDoors, oldDoors.Length);
+                            Array.Copy(oldHinges, newHinges, Math.Min(oldHinges.Length, oldDoors.Length));
+                            newDoors[newDoors.Length - 1] = doorMesh;
+                            extras.doors = newDoors;
+                            extras.hinges = newHinges;
+                        }
                     }
                 }
-            return null;
+            }
         }
 
-        private static DoorTemplate CreateDoorTemplate(Material material)
+        private static void RemoveSetADoorsNotFacingOutside(LotUnit lot, VPIGCatalog catalog, VPIGLotRecord record)
         {
-            if (material == null) return null;
-            return new DoorTemplate { mesh = BuildDoorMesh(), material = material };
+            if (lot?.data?.blockData == null || catalog == null || record == null ||
+                setADoorPairMesh == null || setADoorPairG1Mesh == null ||
+                !catalog.TryGetGeometryId(setADoorPairMesh, out int doorGeometryId) ||
+                !catalog.TryGetGeometryId(setADoorPairG1Mesh, out int g1DoorGeometryId)) return;
+
+            HashSet<int> exteriorTargets = new HashSet<int>();
+            BuildingSets family = Assets._ != null ? Assets._.GetBuildingSets(lot) : null;
+            int styleIndex = lot.data.set != null && lot.data.set.Length > 0 ? lot.data.set[0] : -1;
+            Set style = family?.lod0Sets != null && styleIndex >= 0 && styleIndex < family.lod0Sets.Length
+                ? family.lod0Sets[styleIndex] : null;
+            if (style != null)
+            {
+                LotBuilding building = LotManager.building ?? new LotBuilding();
+                foreach (BlockData block in lot.data.blockData)
+                {
+                    if (block.floorBLOCK != 0) continue;
+                    byte row = building.GetSubSet(lot, 0, block);
+                    GameObject prefab = style.GetSubSetOrNull(row, block.shape);
+                    SectionDoorInfo doorInfo = ResolveSectionDoorInfo(lot, style, block, row, prefab, null);
+                    if (!doorInfo.requiresSyntheticDoor) continue;
+                    int side = doorInfo.syntheticSide;
+                    if (IsExteriorSide(lot, block, side)) exteriorTargets.Add(Key(block.x, block.z));
+                }
+            }
+
+            List<(int doorIndex, int blockIndex)> remove = new List<(int, int)>();
+            for (int i = 0; i < record.doors.Count; i++)
+            {
+                int blockIndex = record.doors[i];
+                if (blockIndex < 0 || blockIndex >= record.blocks.Count ||
+                    (record.blocks[blockIndex].lod0GeometryId != doorGeometryId &&
+                     record.blocks[blockIndex].lod0GeometryId != g1DoorGeometryId)) continue;
+                Vector3 position = record.blocks[blockIndex].objectToWorld.GetColumn(3);
+                bool keep = false;
+                foreach (int key in exteriorTargets)
+                {
+                    int x = (key >> 8) - 128;
+                    int z = (key & 255) - 128;
+                    Vector3 tilePosition = lot.GetTileAt(x, z).position;
+                    Vector3 delta = tilePosition - position;
+                    delta.y = 0f;
+                    if (delta.sqrMagnitude <= 0.25f) { keep = true; break; }
+                }
+                if (!keep) remove.Add((i, blockIndex));
+            }
+
+            remove.Sort((a, b) => b.doorIndex.CompareTo(a.doorIndex));
+            foreach ((int doorIndex, int blockIndex) in remove)
+            {
+                record.doors.RemoveAt(doorIndex);
+                record.doorPoints.RemoveAt(doorIndex);
+            }
+            List<int> removeBlockIndices = new List<int>();
+            foreach ((int _, int blockIndex) in remove) removeBlockIndices.Add(blockIndex);
+            removeBlockIndices.Sort((a, b) => b.CompareTo(a));
+            foreach (int blockIndex in removeBlockIndices)
+            {
+                record.blocks.RemoveAt(blockIndex);
+                for (int i = 0; i < record.doors.Count; i++)
+                    if (record.doors[i] > blockIndex) record.doors[i]--;
+            }
         }
 
-        private static Mesh BuildDoorMesh()
+        private static bool IsExteriorSide(LotUnit lot, BlockData block, int side)
+        {
+            LotTile neighbor = Adjacent(lot, block, side);
+            return !neighbor.exists || neighbor.type != (byte)TileType.Building;
+        }
+
+        private static Mesh BuildSetADoorPairMesh(float centerOffset)
+        {
+            Mesh single = BuildSetADoorMesh();
+            float recess = single.bounds.size.z * 0.5f;
+            Quaternion toPositiveX = Quaternion.FromToRotation(Vector3.forward, Vector3.right);
+            CombineInstance[] parts = new CombineInstance[2];
+            for (int doorIndex = 0; doorIndex < parts.Length; doorIndex++)
+            {
+                float signedOffset = doorIndex == 0 ? -centerOffset : centerOffset;
+                parts[doorIndex] = new CombineInstance
+                {
+                    mesh = single,
+                    subMeshIndex = 0,
+                    transform = Matrix4x4.TRS(
+                        toPositiveX * (Vector3.right * signedOffset + Vector3.forward * (3.6f - recess * 1.5f)),
+                        toPositiveX,
+                        new Vector3(0.7f, 1f, 1f))
+                };
+            }
+            Mesh pair = new Mesh { name = "Keep Style SetA entrance pair +X" };
+            pair.CombineMeshes(parts, mergeSubMeshes: true, useMatrices: true, hasLightmapData: false);
+            UnityEngine.Object.Destroy(single);
+            return pair;
+        }
+
+        private static Mesh BuildSetADoorMesh()
         {
             Rect frame = new Rect(0.62f, 0.008f, 0.02f, 0.006f);
             Rect steel = new Rect(0.562f, 0.028f, 0.006f, 0.006f);
@@ -1239,7 +416,7 @@ namespace KeepStyle
             Box(-0.15f, -0.115f, 0.9f, 1.35f, 0.06f, 0.095f, steel);
             Box(0.115f, 0.15f, 0.9f, 1.35f, 0.06f, 0.095f, steel);
             Box(-1.25f, 1.25f, 2.6f, 2.72f, -1f, 0.85f, frame);
-            Mesh mesh = new Mesh { name = "Keep Style generated entrance" };
+            Mesh mesh = new Mesh { name = "Keep Style SetA entrance" };
             mesh.SetVertices(vertices);
             mesh.SetNormals(normals);
             mesh.SetUVs(0, uv);
@@ -1250,35 +427,35 @@ namespace KeepStyle
             void Box(float x0, float x1, float y0, float y1, float z0, float z1, Rect picture)
             {
                 int start = vertices.Count;
-                AddBox(vertices, normals, uv, triangles, x0, x1, y0, y1, z0 - z1, picture, picture);
+                AddSetABox(vertices, normals, uv, triangles, x0, x1, y0, y1, z0 - z1, picture, picture);
                 for (int i = start; i < vertices.Count; i++) vertices[i] += Vector3.forward * z1;
             }
 
             void Face(float x0, float x1, float y0, float y1, float z, Rect picture)
             {
-                AddQuad(vertices, normals, uv, triangles, new Vector3(x0, y0, z), new Vector3(x1, y0, z),
+                AddSetAQuad(vertices, normals, uv, triangles, new Vector3(x0, y0, z), new Vector3(x1, y0, z),
                     new Vector3(x1, y1, z), new Vector3(x0, y1, z), Vector3.forward, picture);
             }
         }
 
-        private static void AddBox(List<Vector3> vertices, List<Vector3> normals, List<Vector2> uv,
+        private static void AddSetABox(List<Vector3> vertices, List<Vector3> normals, List<Vector2> uv,
             List<int> triangles, float x0, float x1, float y0, float y1, float z0, Rect front, Rect sides)
         {
-            AddQuad(vertices, normals, uv, triangles, new Vector3(x0, y0, 0f), new Vector3(x1, y0, 0f),
+            AddSetAQuad(vertices, normals, uv, triangles, new Vector3(x0, y0, 0f), new Vector3(x1, y0, 0f),
                 new Vector3(x1, y1, 0f), new Vector3(x0, y1, 0f), Vector3.forward, front);
-            AddQuad(vertices, normals, uv, triangles, new Vector3(x1, y0, z0), new Vector3(x0, y0, z0),
+            AddSetAQuad(vertices, normals, uv, triangles, new Vector3(x1, y0, z0), new Vector3(x0, y0, z0),
                 new Vector3(x0, y1, z0), new Vector3(x1, y1, z0), Vector3.back, sides);
-            AddQuad(vertices, normals, uv, triangles, new Vector3(x0, y0, z0), new Vector3(x0, y0, 0f),
+            AddSetAQuad(vertices, normals, uv, triangles, new Vector3(x0, y0, z0), new Vector3(x0, y0, 0f),
                 new Vector3(x0, y1, 0f), new Vector3(x0, y1, z0), Vector3.left, sides);
-            AddQuad(vertices, normals, uv, triangles, new Vector3(x1, y0, 0f), new Vector3(x1, y0, z0),
+            AddSetAQuad(vertices, normals, uv, triangles, new Vector3(x1, y0, 0f), new Vector3(x1, y0, z0),
                 new Vector3(x1, y1, z0), new Vector3(x1, y1, 0f), Vector3.right, sides);
-            AddQuad(vertices, normals, uv, triangles, new Vector3(x0, y1, 0f), new Vector3(x1, y1, 0f),
+            AddSetAQuad(vertices, normals, uv, triangles, new Vector3(x0, y1, 0f), new Vector3(x1, y1, 0f),
                 new Vector3(x1, y1, z0), new Vector3(x0, y1, z0), Vector3.up, sides);
-            AddQuad(vertices, normals, uv, triangles, new Vector3(x0, y0, z0), new Vector3(x1, y0, z0),
+            AddSetAQuad(vertices, normals, uv, triangles, new Vector3(x0, y0, z0), new Vector3(x1, y0, z0),
                 new Vector3(x1, y0, 0f), new Vector3(x0, y0, 0f), Vector3.down, sides);
         }
 
-        private static void AddQuad(List<Vector3> vertices, List<Vector3> normals, List<Vector2> uv,
+        private static void AddSetAQuad(List<Vector3> vertices, List<Vector3> normals, List<Vector2> uv,
             List<int> triangles, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Vector3 normal, Rect texture)
         {
             int start = vertices.Count;
@@ -1292,152 +469,956 @@ namespace KeepStyle
             triangles.Add(start); triangles.Add(start + 2); triangles.Add(start + 3);
         }
 
-        private static float FindWallFront(List<VPIGVertex> piece, Vector3 outward)
+        private static byte HouseEntranceSection(LotTile tile)
         {
-            float front = 2f;
-            for (int i = 0; i + 2 < piece.Count; i += 3)
+            if (tile.shape[tile.level] == 1)
+                return tile.rotation[tile.level] == 3 ? (byte)5 : (byte)4;
+            return (byte)Utils.ToV2Int(tile.position).GetDeterministicR(4, 6);
+        }
+
+        private static ConstructionPlan BuildPlan(LotUnit lot, LotBuilding building)
+        {
+            ConstructionPlan plan = new ConstructionPlan();
+            BuildingSets family = Assets._.GetBuildingSets(lot);
+            if (family?.lod0Sets == null || lot.data.set == null || lot.data.set.Length == 0) return plan;
+            int styleIndex = lot.data.set[0];
+            if (styleIndex < 0 || styleIndex >= family.lod0Sets.Length) return plan;
+            Set style = family.lod0Sets[styleIndex];
+            plan.style = style;
+            List<List<BlockData>> components = GroundComponents(lot);
+            HashSet<int> occupied = new HashSet<int>();
+            foreach (List<BlockData> component in components)
+                foreach (BlockData block in component) occupied.Add(Key(block.x, block.z));
+
+            DecisionLog log = new DecisionLog
             {
-                float left = float.MaxValue, right = float.MinValue;
-                float bottom = float.MaxValue, furthest = float.MinValue;
-                for (int j = 0; j < 3; j++)
+                lot = lot.data.lotIndex,
+                zone = lot.estate.ToString(),
+                rci = lot.rci.ToString(),
+                style = style.name
+            };
+            int componentNumber = 0;
+            foreach (List<BlockData> component in components)
+            {
+                BuildingDecision decision = new BuildingDecision { number = ++componentNumber };
+                log.buildings.Add(decision);
+                List<BoundaryEdge> boundary = Boundary(component, occupied);
+
+                foreach (BlockData block in component)
                 {
-                    Vector3 p = piece[i + j].position;
-                    float across = outward.z * p.x - outward.x * p.z;
-                    left = Mathf.Min(left, across);
-                    right = Mathf.Max(right, across);
-                    bottom = Mathf.Min(bottom, p.y);
-                    furthest = Mathf.Max(furthest, KeepStyleDoorSoup.Dot(p, outward));
+                    byte current = building.GetSubSet(lot, 0, block);
+                    GameObject prefab = style.GetSubSetOrNull(current, block.shape);
+                    StoreSectionLabel(lot, decision, style, block, current, plan);
+                    if (ResolveSectionDoorInfo(lot, style, block, current, prefab, plan).sideMask == 0) continue;
+
+                    int beforeCost = CountForbiddenExits(lot, style, block, prefab, current, boundary, plan, out int beforeExits);
+                    int chosenRow = ChooseBestSectionRow(lot, style, block, current, boundary, plan);
+                    GameObject chosenPrefab = style.GetSubSetOrNull(chosenRow, block.shape);
+                    int afterCost = chosenRow >= 0
+                        ? CountForbiddenExits(lot, style, block, chosenPrefab, chosenRow, boundary, plan, out _)
+                        : int.MaxValue;
+                    if (chosenRow >= 0 && chosenRow != current)
+                    {
+                        plan.rowOverrides[Key(block.x, block.z)] = (byte)chosenRow;
+                        StoreSectionLabel(lot, decision, style, block, (byte)chosenRow, plan);
+                    }
+                    int labelKey = Key(block.x, block.z);
+                    if (decision.sectionLabels.TryGetValue(labelKey, out string sectionLabel))
+                        decision.sectionLabels[labelKey] = sectionLabel + " choice=" + current + "->" + chosenRow +
+                            " forbiddenCost=" + beforeCost + "->" + afterCost + " exits=" + beforeExits +
+                            (beforeCost > 0 ? " candidates=[" + CandidateRowSummary(lot, style, block, boundary, plan) + "]" : "");
                 }
-                if (left < 1.05f && right > -1.05f && bottom < 1.9f)
-                    front = Mathf.Max(front, furthest);
+
+                foreach (BlockData block in component)
+                {
+                    int key = Key(block.x, block.z);
+                    int row = plan.rowOverrides.TryGetValue(key, out byte planned)
+                        ? planned : building.GetSubSet(lot, 0, block);
+                    GameObject prefab = style.GetSubSetOrNull(row, block.shape);
+                    SectionDoorInfo doorInfo = ResolveSectionDoorInfo(lot, style, block, row, prefab, plan);
+                    if (!doorInfo.requiresSyntheticDoor) continue;
+                    BoundaryEdge selectedEdge = boundary.Find(edge => SameCell(edge.block, block) &&
+                        edge.side == doorInfo.syntheticSide);
+                    if (selectedEdge == null) continue;
+                    plan.setADoorSides[key] = doorInfo.syntheticSide;
+                    StoreSectionLabel(lot, decision, style, block, (byte)row, plan);
+                }
+
+                if (HasEntrance(lot, style, component, plan, building)) continue;
+                List<BoundaryEdge> ordered = OrderFromRoad(lot, component, boundary);
+                BoundaryEdge chosen = ordered.Find(edge => CanPlaceEntrance(lot, style, edge.block, edge.side, occupied));
+                if (chosen == null)
+                {
+                    chosen = ordered.Find(edge => EntranceRow(lot, edge.block, style) >= 0);
+                }
+                if (chosen == null) continue;
+
+                int entryRow = EntranceRow(lot, chosen.block, style);
+                plan.rowOverrides[Key(chosen.block.x, chosen.block.z)] = (byte)entryRow;
+                StoreSectionLabel(lot, decision, style, chosen.block, (byte)entryRow, plan);
+                foreach (BlockData block in component)
+                {
+                    int key = Key(block.x, block.z);
+                    int row = plan.rowOverrides.TryGetValue(key, out byte planned)
+                        ? planned : building.GetSubSet(lot, 0, block);
+                    StoreSectionLabel(lot, decision, style, block, (byte)row, plan);
+                }
             }
-            return Mathf.Min(front, 3.6f);
+            Flush(log);
+            return plan;
         }
 
-        private static int CountTaggedDoorPrefabs(Set style)
+        private static void StoreSectionLabel(LotUnit lot, BuildingDecision building, Set style, BlockData block,
+            byte row, ConstructionPlan plan)
         {
-            int count = 0;
-            for (int row = 0; row < Set.SubSetCount; row++)
-                for (int shape = 0; shape < 4; shape++)
-                {
-                    GameObject prefab = style.GetSubSetOrNull(row, shape);
-                    if (GetDoorExtras(prefab).Exists(extras => extras.doors != null && extras.doors.Length > 0)) count++;
-                }
-            return count;
-        }
-
-        private static List<SGBlockExtras> GetDoorExtras(GameObject prefab)
-        {
-            SGBlockExtras extras = prefab == null ? null : prefab.GetComponent<SGBlockExtras>();
-            return extras == null ? new List<SGBlockExtras>() : new List<SGBlockExtras> { extras };
-        }
-
-        private static int FindDoorRow(LotUnit lot, Set style, BlockData block, int side, int preferred, bool useGeometry)
-        {
-            foreach (int row in GroundFloorRows(lot, block, preferred, forEntrance: true))
-                if (RowHasDoorFacing(lot, style, block, side, row, useGeometry) &&
-                    !HasForbiddenDoorFacing(lot, style, block, row, useGeometry, null)) return row;
-            return -1;
-        }
-
-        private static int FindAnyDoorRow(Set style, BlockData block, int preferred)
-        {
-            if (RowHasAnyDoor(style, block, preferred)) return preferred;
-            for (int row = 0; row < Set.SubSetCount; row++)
-                if (row != preferred && RowHasAnyDoor(style, block, row)) return row;
-            return -1;
-        }
-
-        private static bool RowHasAnyDoor(Set style, BlockData block, int row)
-        {
+            int key = Key(block.x, block.z);
+            building.sections[key] = row;
             GameObject prefab = style.GetSubSetOrNull(row, block.shape);
-            List<SGBlockExtras> extras = GetDoorExtras(prefab);
-            return extras.Exists(item => item.doors != null && item.doors.Length > 0) ||
-                (activeUseGeometry && KeepStyleDoorWindows.HasDoor(prefab, style.material));
-        }
-
-        private static bool RowHasDoorFacing(LotUnit lot, Set style, BlockData block, int side, int row, bool useGeometry)
-        {
-            GameObject prefab = style.GetSubSetOrNull(row, block.shape);
-            Vector3 outward = SideOutward(lot.data, side);
-            Quaternion rotation = lot.data.lotRotation * Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f);
-            int desiredSide = DirectionSide(Quaternion.Inverse(rotation) * outward);
-            foreach (SGBlockExtras extras in GetDoorExtras(prefab))
-            {
-                if (extras.doors == null || extras.hinges == null) continue;
-                int count = Math.Min(extras.doors.Length, extras.hinges.Length);
-                for (int i = 0; i < count; i++)
+            StringBuilder label = new StringBuilder("x=").Append(block.x).Append(",z=").Append(block.z)
+                .Append(" row=").Append(row.ToString("D2")).Append(" shape=").Append((Shape)block.shape)
+                .Append(" rot=").Append(DataConverter.ByteToRotation(block.rotationY).ToString("0"))
+                .Append(" prefab=").Append(prefab != null ? prefab.name : "<null>");
+            if (IsSetAStyle(style) && IsSetACustomDoorTarget(prefab))
+                label.Append(" setADoorTarget=yes");
+            label.Append(" exits=");
+            bool firstExit = true;
+            for (int side = 0; side < 4; side++)
+                if (HasDoorFacingSide(lot, style, block, prefab, row, side, plan))
                 {
-                    if (extras.doors[i] == null) continue;
-                    Vector3 localDoor = extras.hinges[i] + extras.doors[i].bounds.center;
-                    Vector3 prefabDoor = prefab.transform.InverseTransformPoint(extras.transform.TransformPoint(localDoor));
-                    if (DirectionSide(prefabDoor) == desiredSide)
-                        return true;
+                    if (!firstExit) label.Append(',');
+                    firstExit = false;
+                    label.Append(SideName(side));
                 }
-            }
-            return useGeometry && KeepStyleDoorWindows.HasDoorFacing(prefab, Quaternion.Inverse(rotation) * outward, style.material);
-        }
-
-        private static int FindDoorlessRow(LotUnit lot, Set style, BlockData block, int preferred, bool useGeometry)
-        {
-            foreach (int row in GroundFloorRows(lot, block, preferred, forEntrance: false))
+            if (firstExit) label.Append("none");
+            label.Append(" sides[");
+            for (int side = 0; side < 4; side++)
             {
-                GameObject prefab = style.GetSubSetOrNull(row, block.shape);
-                bool taggedDoor = prefab != null && GetDoorExtras(prefab)
-                    .Exists(extras => extras.doors != null && extras.doors.Length > 0);
-                bool geometricDoor = prefab != null && useGeometry && KeepStyleDoorWindows.HasDoor(prefab, style.material);
-                bool doorless = prefab != null && !taggedDoor && !geometricDoor;
-                activeLog?.Detail("building=" + (activeLog.Component(block)?.number ?? 0) + " cell=" + Cell(block) +
-                    " doorless-row candidate=" + row + " shape=" + block.shape + " prefab=" + (prefab != null ? prefab.name : "<null>") +
-                    " taggedDoor=" + taggedDoor + " geometricDoor=" + geometricDoor + " accepted=" + doorless);
-                if (doorless) return row;
-            }
-            return -1;
-        }
-
-        private static List<int> GroundFloorRows(LotUnit lot, BlockData block, int preferred, bool forEntrance)
-        {
-            List<int> rows = new List<int>(4);
-            LotTile tile = lot != null ? lot.GetTileAt(block.x, block.z) : default(LotTile);
-            int first = 0;
-            int last = 1;
-            if (lot != null && lot.isHouse)
-            {
-                if (forEntrance)
-                {
-                    first = 4;
-                    last = 5;
-                }
+                if (side > 0) label.Append(';');
+                LotTile adjacent = Adjacent(lot, block, side);
+                label.Append(SideName(side)).Append(':')
+                    .Append(HasDoorFacingSide(lot, style, block, prefab, row, side, plan) ? "door" : "wall").Append('@');
+                if (adjacent.exists && adjacent.type == (byte)TileType.Building)
+                    label.Append("building");
                 else
                 {
-                    first = 0;
-                    last = 3;
+                    bool allowed = IsAllowedSide(lot, block, side, out string surface);
+                    label.Append(allowed ? "allowed:" : "forbidden:").Append(surface);
                 }
             }
-            else if (lot != null && (lot.rci == RCI.C || lot.rci == RCI.I))
+            label.Append(']');
+            if (prefab != null)
             {
-                first = 0;
-                last = 3;
+                Quaternion rotation = lot.data.lotRotation * Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f);
+                label.Append(" sideMap[");
+                Vector3[] localFaces = { Vector3.right, Vector3.forward, Vector3.left, Vector3.back };
+                for (int i = 0; i < localFaces.Length; i++)
+                {
+                    if (i > 0) label.Append(',');
+                    label.Append(LocalFaceName(i)).Append('>').Append(SideName(WorldToLotSide(lot, rotation * localFaces[i])));
+                }
+                label.Append(']');
+                SGBlockExtras extras = prefab.GetComponent<SGBlockExtras>();
+                if (extras?.doors != null && extras.hinges != null)
+                {
+                    label.Append(" prefabDoors[");
+                    int count = Math.Min(extras.doors.Length, extras.hinges.Length);
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (i > 0) label.Append(',');
+                        if (extras.doors[i] == null) { label.Append("null"); continue; }
+                        Vector3 center = extras.hinges[i] + extras.doors[i].bounds.center;
+                        Vector3 local = prefab.transform.InverseTransformPoint(extras.transform.TransformPoint(center));
+                        int face = DirectionSide(local);
+                        label.Append(LocalFaceName(face)).Append('>').Append(SideName(WorldToLotSide(lot, rotation * FaceVector(face))));
+                    }
+                    label.Append(']');
+                }
+                else label.Append(" prefabDoors=none");
             }
-            else if (lot != null && lot.rci == RCI.S)
-            {
-                first = forEntrance && tile.buildingEntrance ? Set.ServiceEntranceSubSet : 0;
-                last = first;
-            }
-
-            if (preferred >= first && preferred <= last) rows.Add(preferred);
-            for (int row = first; row <= last; row++)
-                if (row != preferred) rows.Add(row);
-            return rows;
+            if (plan.setADoorSides.TryGetValue(key, out int customSide))
+                label.Append(" keepstyleDoor=").Append(SideName(customSide));
+            building.sectionLabels[key] = label.ToString();
         }
 
-        private static bool RowIsDoorless(Set style, int shape, int row, bool useGeometry)
+        private static bool HasDoorFacingSide(LotUnit lot, Set style, BlockData block,
+            GameObject prefab, int row, int side, ConstructionPlan plan)
         {
-            GameObject prefab = style.GetSubSetOrNull(row, shape);
+            if (side < 0 || side > 3) return false;
+            return (ResolveSectionDoorInfo(lot, style, block, row, prefab, plan).sideMask & (1 << side)) != 0;
+        }
+
+        private static SectionDoorInfo ResolveSectionDoorInfo(LotUnit lot, Set style, BlockData block,
+            int row, GameObject prefab, ConstructionPlan plan)
+        {
+            int key = Key(block.x, block.z);
+            if (plan != null && plan.setADoorSides.TryGetValue(key, out int plannedSetADoorSide))
+                return new SectionDoorInfo { sideMask = 1 << plannedSetADoorSide };
+
+            if (TryResolveDutchCanalSection(lot, style, block, row, prefab, out int dutchMask))
+                return new SectionDoorInfo { sideMask = dutchMask };
+
+            if (TryResolveSyntheticDoor(lot, style, block, prefab, out int syntheticSide))
+                return new SectionDoorInfo
+                {
+                    sideMask = 1 << syntheticSide,
+                    requiresSyntheticDoor = true,
+                    syntheticSide = syntheticSide
+                };
+
+            if (HasTaggedDoor(prefab))
+            {
+                int mask = 0;
+                for (int side = 0; side < 4; side++)
+                    if (TaggedDoorFacesSide(lot, block, prefab, side)) mask |= 1 << side;
+                return new SectionDoorInfo { sideMask = mask };
+            }
+
+            bool hasNamedFeature = false;
+            int namedMask = 0;
+            for (int side = 0; side < 4; side++)
+            {
+                bool matchesSide = TryGetNamedEntranceSide(lot, block, prefab, side, out bool found);
+                hasNamedFeature |= found;
+                if (matchesSide) namedMask |= 1 << side;
+            }
+            if (hasNamedFeature) return new SectionDoorInfo { sideMask = namedMask };
+            return new SectionDoorInfo { sideMask = IsEntranceRow(lot, row) ? 0xF : 0 };
+        }
+
+        private static bool TryResolveSyntheticDoor(LotUnit lot, Set style, BlockData block,
+            GameObject prefab, out int side)
+        {
+            side = -1;
+            if (KeepStyleMod.Instance?.settings?.fixSetADoors != true || !IsSetAStyle(style) ||
+                !IsSetACustomDoorTarget(prefab)) return false;
+            side = SetADoorSide(lot, block, prefab);
+            return side >= 0 && side < 4;
+        }
+
+        private static bool TryResolveDutchCanalSection(LotUnit lot, Set style, BlockData block,
+            int row, GameObject prefab, out int sideMask)
+        {
+            sideMask = 0;
+            if (style == null || style.contentID != "ebf4c8a72e8146d682ab47548ed32169/StyleDutchCanal") return false;
+
+            Quaternion rotation = lot.data.lotRotation *
+                Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f);
+            bool threeSidedDoorPrefab =
+                (row == 1 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s1_L") ||
+                (row == 5 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s5_L") ||
+                (row == 3 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s3_L") ||
+                (row == 0 && block.shape == (byte)Shape.U && prefab != null && prefab.name == "s0_U");
+            bool threeSidedUDoorPrefabMissingPositiveX =
+                (row == 3 && block.shape == (byte)Shape.U && prefab != null && prefab.name == "s3_U") ||
+                (row == 5 && block.shape == (byte)Shape.U && prefab != null && prefab.name == "s5_U");
+            if (threeSidedDoorPrefab || threeSidedUDoorPrefabMissingPositiveX)
+            {
+                Vector3 localSideWithoutDoor = threeSidedUDoorPrefabMissingPositiveX
+                    ? Vector3.right
+                    : Vector3.left;
+                int sideWithoutDoor = WorldToLotSide(lot, rotation * localSideWithoutDoor);
+                sideMask = 0xF & ~(1 << sideWithoutDoor);
+                return true;
+            }
+            if (row == 2 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s2_L")
+            {
+                // This section has exits on local +X and +Z. Depending on the
+                // lot rotation these are the observed street/walkway and lawn sides.
+                sideMask = (1 << WorldToLotSide(lot, rotation * Vector3.right)) |
+                    (1 << WorldToLotSide(lot, rotation * Vector3.forward));
+                return true;
+            }
+            if (row == 4 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s4_L")
+            {
+                // The L section has exits on local +X and +Z.
+                sideMask = (1 << WorldToLotSide(lot, rotation * Vector3.right)) |
+                    (1 << WorldToLotSide(lot, rotation * Vector3.forward));
+                return true;
+            }
+            if (row == 4 && block.shape == (byte)Shape.I && prefab != null && prefab.name == "s4_I")
+            {
+                // The I section's entrance is on local +X.
+                sideMask = 1 << WorldToLotSide(lot, rotation * Vector3.right);
+                return true;
+            }
+            if (row == 3 && block.shape == (byte)Shape.I && prefab != null && prefab.name == "s3_I")
+            {
+                sideMask = 1 << WorldToLotSide(lot, rotation * Vector3.right);
+                return true;
+            }
+            if (row == 5 && block.shape == (byte)Shape.I && prefab != null && prefab.name == "s5_I")
+            {
+                sideMask = 1 << WorldToLotSide(lot, rotation * Vector3.right);
+                return true;
+            }
+            return false;
+        }
+
+        private static void BuildDoorFrontPropExclusion(LotUnit lot, LotBuilding building)
+        {
+            doorPropExclusions.Remove(lot);
+            BuildingSets family = Assets._.GetBuildingSets(lot);
+            if (family?.lod0Sets == null || lot.data.set == null || lot.data.set.Length == 0 ||
+                lot.data.set[0] >= family.lod0Sets.Length) return;
+            Set style = family.lod0Sets[lot.data.set[0]];
+            if (style == null) return;
+
+            List<List<BlockData>> components = GroundComponents(lot);
+            HashSet<int> occupied = new HashSet<int>();
+            foreach (List<BlockData> component in components)
+                foreach (BlockData block in component) occupied.Add(Key(block.x, block.z));
+
+            DoorPropExclusion exclusion = new DoorPropExclusion();
+            plans.TryGetValue(lot, out ConstructionPlan plan);
+            foreach (List<BlockData> component in components)
+            {
+                List<BoundaryEdge> boundary = Boundary(component, occupied);
+                foreach (BlockData block in component)
+                {
+                    int row = building.GetSubSet(lot, 0, block);
+                    GameObject prefab = style.GetSubSetOrNull(row, block.shape);
+                    SectionDoorInfo doorInfo = ResolveSectionDoorInfo(lot, style, block, row, prefab, plan);
+                    if (doorInfo.sideMask == 0) continue;
+                    foreach (BoundaryEdge edge in boundary)
+                    {
+                        if (!SameCell(edge.block, block)) continue;
+                        if (!HasDoorFacingSide(lot, style, block, prefab, row, edge.side, plan)) continue;
+                        LotTile front = Adjacent(lot, block, edge.side);
+                        if (!front.exists || front.type != (byte)TileType.Prop) continue;
+                        Vector3 outward = SideOutward(lot.data, edge.side).normalized;
+                        Vector3 wallPoint = lot.GetTileAt(block.x, block.z).position + outward *
+                            (LotManager._ != null ? LotManager._.cellSize : 6f) * .5f;
+                        int2 groundSeed = new int2((int)front.position.x,
+                            (int)front.position.z + 7919 * lot.data.lotIndex);
+                        Quaternion groundRotation = lot.data.lotRotation *
+                            Quaternion.Euler(0f, Utils.GetRandomRotation(groundSeed), 0f);
+                        AddDoorFrontPlacement(exclusion, GroundPropSeedKey(lot, front), new DoorFrontPlacement
+                        {
+                            position = front.position,
+                            rotation = groundRotation,
+                            wallPoint = wallPoint,
+                            towardWall = -outward
+                        });
+                        if (lot.pus != null)
+                            foreach (PropUnit prop in lot.pus)
+                                if (IsInsideCell(lot, prop.position, front.position))
+                                {
+                                    int2 seed = new int2((int)(prop.position.x * 10f) + 7919 * (int)(prop.position.y * 10f),
+                                        (int)(prop.position.z * 10f) + 7919 * lot.data.lotIndex);
+                                    Vector3 position = prop.position;
+                                    Quaternion rotation;
+                                    if (prop.propType == PropType.Roof)
+                                        rotation = lot.data.lotRotation * Quaternion.Euler(0f,
+                                            prop.rotationY + Utils.GetRandomRotation(seed), 0f);
+                                    else if (prop.propType == PropType.Parking && prop.space == 0)
+                                        rotation = Quaternion.Euler(0f, prop.rotationY, 0f);
+                                    else if (prop.propType == PropType.Parking)
+                                    {
+                                        rotation = Quaternion.Euler(0f, prop.rotationY + Utils.GetRandomRotation(seed), 0f);
+                                        position += new Vector3(seed.GetDeterministic01(9002) * 2f - 1f, 0f,
+                                            seed.GetDeterministic01(9003) * 2f - 1f);
+                                    }
+                                    else rotation = Quaternion.Euler(0f, prop.rotationY, 0f);
+                                    AddDoorFrontPlacement(exclusion, PropUnitSeedKey(lot, prop), new DoorFrontPlacement
+                                    {
+                                        position = position,
+                                        rotation = rotation,
+                                        wallPoint = wallPoint,
+                                        towardWall = -outward
+                                    });
+                                }
+                    }
+                }
+            }
+            doorPropExclusions.Add(lot, exclusion);
+        }
+
+        private static bool IsSetAStyle(Set style)
+        {
+            return style != null && string.Equals(style.name, "SetA", StringComparison.OrdinalIgnoreCase) &&
+                string.IsNullOrEmpty(style.contentID);
+        }
+
+        private static bool IsSetACustomDoorTarget(GameObject prefab)
+        {
+            return TryGetSetADoorLocalSide(prefab, out _);
+        }
+
+        private static int SetADoorSide(LotUnit lot, BlockData block, GameObject prefab)
+        {
+            Quaternion rotation = lot.data.lotRotation *
+                Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f);
+            if (!TryGetSetADoorLocalSide(prefab, out Vector3 localSide))
+                return -1;
+            return WorldToLotSide(lot, rotation * localSide);
+        }
+
+        private static bool TryGetSetADoorLocalSide(GameObject prefab, out Vector3 localSide)
+        {
+            localSide = Vector3.zero;
             if (prefab == null) return false;
-            bool taggedDoor = GetDoorExtras(prefab).Exists(extras => extras.doors != null && extras.doors.Length > 0);
-            return !taggedDoor &&
-                (!useGeometry || !KeepStyleDoorWindows.HasDoor(prefab, style.material));
+            switch (prefab.name)
+            {
+                case "G0I":
+                case "G1I":
+                    localSide = Vector3.right;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static long GroundPropSeedKey(LotUnit lot, LotTile tile)
+        {
+            return SeedKey((int)tile.position.x, (int)tile.position.z + 7919 * lot.data.lotIndex);
+        }
+
+        private static void AddDoorFrontPlacement(DoorPropExclusion exclusion, long seed, DoorFrontPlacement placement)
+        {
+            if (!exclusion.placements.TryGetValue(seed, out List<DoorFrontPlacement> placements))
+            {
+                placements = new List<DoorFrontPlacement>();
+                exclusion.placements.Add(seed, placements);
+            }
+            placements.Add(placement);
+        }
+
+        private static long PropUnitSeedKey(LotUnit lot, PropUnit prop)
+        {
+            return SeedKey((int)(prop.position.x * 10f) + 7919 * (int)(prop.position.y * 10f),
+                (int)(prop.position.z * 10f) + 7919 * lot.data.lotIndex);
+        }
+
+        private static bool IsInsideCell(LotUnit lot, Vector3 position, Vector3 center)
+        {
+            float cellSize = LotManager._ != null ? LotManager._.cellSize : 6f;
+            Vector3 delta = position - center;
+            if (Mathf.Abs(delta.y) > Mathf.Max(1.5f, cellSize * .25f)) return false;
+            delta.y = 0f;
+            return Mathf.Abs(Vector3.Dot(delta, lot.data.moveX.normalized)) <= cellSize * .5f &&
+                Mathf.Abs(Vector3.Dot(delta, lot.data.moveZ.normalized)) <= cellSize * .5f;
+        }
+
+        private static bool TryGetPrefabLocalBounds(GameObject prefab, out Bounds bounds)
+        {
+            bool hasBounds = false;
+            bounds = default;
+            Matrix4x4 worldToRoot = prefab.transform.worldToLocalMatrix;
+
+            foreach (MeshFilter filter in prefab.GetComponentsInChildren<MeshFilter>(true))
+            {
+                if (filter.sharedMesh == null) continue;
+                IncludeLocalBounds(filter.sharedMesh.bounds,
+                    worldToRoot * filter.transform.localToWorldMatrix, ref hasBounds, ref bounds);
+            }
+            foreach (SkinnedMeshRenderer renderer in prefab.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                IncludeLocalBounds(renderer.localBounds,
+                    worldToRoot * renderer.transform.localToWorldMatrix, ref hasBounds, ref bounds);
+            return hasBounds;
+        }
+
+        private static void IncludeLocalBounds(Bounds source, Matrix4x4 toRoot, ref bool hasBounds, ref Bounds total)
+        {
+            Vector3 min = source.min;
+            Vector3 max = source.max;
+            for (int x = 0; x < 2; x++)
+            for (int y = 0; y < 2; y++)
+            for (int z = 0; z < 2; z++)
+            {
+                Vector3 corner = toRoot.MultiplyPoint3x4(new Vector3(
+                    x == 0 ? min.x : max.x,
+                    y == 0 ? min.y : max.y,
+                    z == 0 ? min.z : max.z));
+                if (!hasBounds) { total = new Bounds(corner, Vector3.zero); hasBounds = true; }
+                else total.Encapsulate(corner);
+            }
+        }
+
+        private static bool PropTooLargeOrCloseToWall(GameObject prefab, Bounds localBounds,
+            DoorFrontPlacement placement, LotUnit lot, float cellSize)
+        {
+            Transform root = prefab.transform;
+            Matrix4x4 toWorld = Matrix4x4.TRS(
+                placement.position + placement.rotation * root.localPosition,
+                placement.rotation * root.localRotation,
+                root.localScale);
+            Vector3 axisX = lot.data.moveX.normalized;
+            Vector3 axisZ = lot.data.moveZ.normalized;
+            Vector3 min = localBounds.min;
+            Vector3 max = localBounds.max;
+            float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
+            float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+            float minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
+            float nearestWallProjection = float.NegativeInfinity;
+            Vector3 towardWall = placement.towardWall.normalized;
+            for (int x = 0; x < 2; x++)
+            for (int y = 0; y < 2; y++)
+            for (int z = 0; z < 2; z++)
+            {
+                Vector3 corner = toWorld.MultiplyPoint3x4(new Vector3(
+                    x == 0 ? min.x : max.x,
+                    y == 0 ? min.y : max.y,
+                    z == 0 ? min.z : max.z));
+                float alongX = Vector3.Dot(corner, axisX);
+                float alongY = Vector3.Dot(corner, Vector3.up);
+                float alongZ = Vector3.Dot(corner, axisZ);
+                minX = Mathf.Min(minX, alongX); maxX = Mathf.Max(maxX, alongX);
+                minY = Mathf.Min(minY, alongY); maxY = Mathf.Max(maxY, alongY);
+                minZ = Mathf.Min(minZ, alongZ); maxZ = Mathf.Max(maxZ, alongZ);
+                nearestWallProjection = Mathf.Max(nearestWallProjection, Vector3.Dot(corner, towardWall));
+            }
+
+            float maxSide = cellSize * .25f;
+            if (maxX - minX > maxSide || maxY - minY > maxSide || maxZ - minZ > maxSide) return true;
+            float wallProjection = Vector3.Dot(placement.wallPoint, towardWall);
+            return wallProjection - nearestWallProjection < .5f;
+        }
+
+        private static long SeedKey(int x, int z)
+        {
+            return ((long)(uint)x << 32) | (uint)z;
+        }
+
+        private static void Flush(DecisionLog log)
+        {
+            StringBuilder text = new StringBuilder("lot=").Append(log.lot)
+                .Append(" zone=").Append(log.zone)
+                .Append(" rci=").Append(log.rci)
+                .Append(" style=").Append(log.style);
+            foreach (BuildingDecision building in log.buildings)
+            {
+                text.Append("\n  building=").Append(building.number);
+                AppendGroundSectionMap(text, building);
+            }
+            WriteLog(string.Empty);
+            WriteLog(text.ToString());
+        }
+
+        private static void AppendGroundSectionMap(StringBuilder text, BuildingDecision building)
+        {
+            if (building.sections.Count == 0) return;
+            int minX = int.MaxValue, maxX = int.MinValue;
+            int minZ = int.MaxValue, maxZ = int.MinValue;
+            foreach (int key in building.sections.Keys)
+            {
+                int x = (key >> 8) - 128;
+                int z = (key & 255) - 128;
+                minX = Math.Min(minX, x);
+                maxX = Math.Max(maxX, x);
+                minZ = Math.Min(minZ, z);
+                maxZ = Math.Max(maxZ, z);
+            }
+
+            List<int> orderedKeys = new List<int>(building.sections.Keys);
+            orderedKeys.Sort((a, b) =>
+            {
+                int az = (a & 255) - 128;
+                int bz = (b & 255) - 128;
+                int compare = bz.CompareTo(az);
+                return compare != 0 ? compare : ((a >> 8) - 128).CompareTo((b >> 8) - 128);
+            });
+            int idWidth = Math.Max(2, orderedKeys.Count.ToString().Length);
+            int columnWidth = idWidth + 3;
+            Dictionary<int, string> ids = new Dictionary<int, string>();
+            for (int i = 0; i < orderedKeys.Count; i++) ids[orderedKeys[i]] = (i + 1).ToString("D" + idWidth);
+
+            text.Append("\n    ground section map (# = legend below; x increases left, z decreases downward)");
+            text.Append("\n       ");
+            for (int x = maxX; x >= minX; x--)
+                text.Append(CenterInColumn("x=" + x, columnWidth));
+            for (int z = maxZ; z >= minZ; z--)
+            {
+                text.Append("\n z=").Append(z.ToString().PadLeft(3)).Append(" ");
+                for (int x = maxX; x >= minX; x--)
+                {
+                    text.Append(ids.ContainsKey(Key(x, z))
+                        ? "+" + new string('-', idWidth) + "+ " : new string(' ', columnWidth));
+                }
+                text.Append("\n       ");
+                for (int x = maxX; x >= minX; x--)
+                {
+                    if (ids.TryGetValue(Key(x, z), out string id))
+                        text.Append('|').Append(id).Append("| ");
+                    else text.Append(new string(' ', columnWidth));
+                }
+                text.Append("\n       ");
+                for (int x = maxX; x >= minX; x--)
+                    text.Append(ids.ContainsKey(Key(x, z))
+                        ? "+" + new string('-', idWidth) + "+ " : new string(' ', columnWidth));
+            }
+
+            text.Append("\n    section legend:");
+            foreach (int key in orderedKeys)
+            {
+                if (!building.sectionLabels.TryGetValue(key, out string label)) continue;
+                text.Append("\n      #").Append(ids[key]).Append(' ').Append(label);
+            }
+        }
+
+        private static string CenterInColumn(string value, int width)
+        {
+            if (value.Length >= width) return value;
+            int left = (width - value.Length) / 2;
+            return new string(' ', left) + value + new string(' ', width - value.Length - left);
+        }
+
+        private static bool HasEntrance(LotUnit lot, Set style, List<BlockData> component, ConstructionPlan plan, LotBuilding building)
+        {
+            HashSet<int> occupied = new HashSet<int>();
+            foreach (BlockData block in lot.data.blockData)
+                if (block.floorBLOCK == 0) occupied.Add(Key(block.x, block.z));
+            List<BoundaryEdge> boundary = Boundary(component, occupied);
+            foreach (BlockData block in component)
+            {
+                int key = Key(block.x, block.z);
+                int row = plan.rowOverrides.TryGetValue(Key(block.x, block.z), out byte planned)
+                    ? planned : building.GetSubSet(lot, 0, block);
+                GameObject prefab = style.GetSubSetOrNull(row, block.shape);
+                foreach (BoundaryEdge edge in boundary)
+                    if (SameCell(edge.block, block) &&
+                        HasDoorFacingSide(lot, style, block, prefab, row, edge.side, plan) &&
+                        IsAllowedSide(lot, block, edge.side, out _)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsEntranceRow(LotUnit lot, int row)
+        {
+            if (lot.isHouse) return row == 4 || row == 5;
+            if (lot.rci == RCI.S) return row == Set.ServiceEntranceSubSet;
+            return row == 0 || row == 1;
+        }
+
+        private static int ChooseBestSectionRow(LotUnit lot, Set style, BlockData block, int current,
+            List<BoundaryEdge> boundary, ConstructionPlan plan)
+        {
+            GameObject currentPrefab = style.GetSubSetOrNull(current, block.shape);
+            int currentForbidden = CountForbiddenExits(lot, style, block, currentPrefab, current, boundary, plan, out int currentExits);
+            if (currentForbidden == 0) return current;
+
+            int bestForbidden = int.MaxValue;
+            int bestExitCount = int.MaxValue;
+            int bestKeepsEntrance = int.MaxValue;
+            List<int> bestRows = new List<int>();
+            for (int row = 0; row <= 5; row++)
+            {
+                GameObject prefab = style.GetSubSetOrNull(row, block.shape);
+                if (prefab == null) continue;
+                int forbidden = CountForbiddenExits(lot, style, block, prefab, row, boundary, plan, out int exits);
+                int keepsEntrance = currentExits > 0 && exits == 0 ? 1 : 0;
+                if (forbidden < bestForbidden ||
+                    (forbidden == bestForbidden && keepsEntrance < bestKeepsEntrance) ||
+                    (forbidden == bestForbidden && keepsEntrance == bestKeepsEntrance && exits < bestExitCount))
+                {
+                    bestForbidden = forbidden;
+                    bestKeepsEntrance = keepsEntrance;
+                    bestExitCount = exits;
+                    bestRows.Clear();
+                    bestRows.Add(row);
+                }
+                else if (forbidden == bestForbidden && keepsEntrance == bestKeepsEntrance && exits == bestExitCount)
+                    bestRows.Add(row);
+            }
+
+            if (bestRows.Count == 0 || bestForbidden >= currentForbidden) return current;
+            bestRows.Sort();
+            int seed = unchecked(block.x * 73856093 ^ block.z * 19349663 ^ current * 83492791);
+            int selected = bestRows[(seed & int.MaxValue) % bestRows.Count];
+            return selected;
+        }
+
+        private static int CountForbiddenExits(LotUnit lot, Set style, BlockData block, GameObject prefab,
+            int row, List<BoundaryEdge> boundary, ConstructionPlan plan, out int exitCount)
+        {
+            int forbidden = 0;
+            exitCount = 0;
+            foreach (BoundaryEdge edge in boundary)
+            {
+                if (!SameCell(edge.block, block) ||
+                    !HasDoorFacingSide(lot, style, block, prefab, row, edge.side, plan)) continue;
+                exitCount++;
+                if (!IsAllowedSide(lot, block, edge.side, out string surface))
+                    forbidden += surface == "park" ? 16 : 1;
+            }
+            return forbidden;
+        }
+
+        private static string CandidateRowSummary(LotUnit lot, Set style, BlockData block,
+            List<BoundaryEdge> boundary, ConstructionPlan plan)
+        {
+            StringBuilder result = new StringBuilder();
+            for (int row = 0; row <= 5; row++)
+            {
+                GameObject prefab = style.GetSubSetOrNull(row, block.shape);
+                if (prefab == null) continue;
+                if (result.Length > 0) result.Append(';');
+                int cost = CountForbiddenExits(lot, style, block, prefab, row, boundary, plan, out _);
+                result.Append(row.ToString("D2")).Append(':').Append(prefab.name).Append(':')
+                    .Append(DoorMaskLabel(ResolveSectionDoorInfo(lot, style, block, row, prefab, plan).sideMask))
+                    .Append('@').Append(cost);
+            }
+            return result.ToString();
+        }
+
+        private static string DoorMaskLabel(int mask)
+        {
+            StringBuilder label = new StringBuilder();
+            for (int side = 0; side < 4; side++)
+                if ((mask & (1 << side)) != 0)
+                {
+                    if (label.Length > 0) label.Append(',');
+                    label.Append(SideName(side));
+                }
+            return label.Length == 0 ? "none" : label.ToString();
+        }
+
+        private static int EntranceRow(LotUnit lot, BlockData block, Set style)
+        {
+            if (lot.isHouse)
+            {
+                LotTile tile = lot.GetTileAt(block.x, block.z);
+                int row = block.shape == 1 ? (block.rotationY == 3 ? 5 : 4)
+                    : Utils.ToV2Int(tile.position).GetDeterministicR(4, 6);
+                return style.GetSubSetOrNull(row, block.shape) != null ? row : -1;
+            }
+            if (lot.rci == RCI.S)
+                return style.GetSubSetOrNull(Set.ServiceEntranceSubSet, block.shape) != null ? Set.ServiceEntranceSubSet : -1;
+            foreach (int row in new[] { 0, 1 })
+                if (style.GetSubSetOrNull(row, block.shape) != null && HasTaggedDoor(style.GetSubSetOrNull(row, block.shape))) return row;
+            foreach (int row in new[] { 0, 1 }) if (style.GetSubSetOrNull(row, block.shape) != null) return row;
+            return -1;
+        }
+
+        private static bool CanPlaceEntrance(LotUnit lot, Set style, BlockData block, int side, HashSet<int> occupied)
+        {
+            if (!IsAllowedSide(lot, block, side, out _)) return false;
+            int row = EntranceRow(lot, block, style);
+            if (row < 0) return false;
+            GameObject prefab = style.GetSubSetOrNull(row, block.shape);
+            plans.TryGetValue(lot, out ConstructionPlan plan);
+            foreach (BoundaryEdge edge in Boundary(new List<BlockData> { block }, occupied))
+                if (HasDoorFacingSide(lot, style, block, prefab, row, edge.side, plan) &&
+                    !IsAllowedSide(lot, block, edge.side, out _)) return false;
+            return HasDoorFacingSide(lot, style, block, prefab, row, side, plan);
+        }
+
+        private static bool HasTaggedDoor(GameObject prefab)
+        {
+            SGBlockExtras extras = prefab != null ? prefab.GetComponent<SGBlockExtras>() : null;
+            return extras?.doors != null && extras.doors.Length > 0;
+        }
+
+        private static bool HasNamedEntranceFeature(GameObject prefab)
+        {
+            if (prefab == null) return false;
+            foreach (Transform child in prefab.GetComponentsInChildren<Transform>(true))
+                if (IsEntranceFeatureName(child.name)) return true;
+            foreach (MeshFilter filter in prefab.GetComponentsInChildren<MeshFilter>(true))
+                if (filter.sharedMesh != null && IsEntranceFeatureName(filter.sharedMesh.name)) return true;
+            return false;
+        }
+
+        private static bool TryGetNamedEntranceSide(LotUnit lot, BlockData block, GameObject prefab,
+            int side, out bool foundFeature)
+        {
+            foundFeature = false;
+            if (prefab == null) return false;
+            Quaternion rotation = lot.data.lotRotation *
+                Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f);
+            foreach (Transform child in prefab.GetComponentsInChildren<Transform>(true))
+            {
+                if (!IsEntranceFeatureName(child.name)) continue;
+                if (NamedFeatureFacesSide(lot, prefab, child, side, rotation)) return true;
+                foundFeature = true;
+            }
+            foreach (MeshFilter filter in prefab.GetComponentsInChildren<MeshFilter>(true))
+            {
+                if (filter.sharedMesh == null || !IsEntranceFeatureName(filter.sharedMesh.name) ||
+                    IsEntranceFeatureName(filter.name)) continue;
+                if (NamedFeatureFacesSide(lot, prefab, filter.transform, side, rotation)) return true;
+                foundFeature = true;
+            }
+            return false;
+        }
+
+        private static bool NamedFeatureFacesSide(LotUnit lot, GameObject prefab,
+            Transform feature, int side, Quaternion rotation)
+        {
+            Vector3 localPosition = prefab.transform.InverseTransformPoint(feature.position);
+            Vector3 localDirection;
+            if (Mathf.Abs(localPosition.x) > Mathf.Abs(localPosition.z) + .2f)
+                localDirection = localPosition.x < 0f ? Vector3.left : Vector3.right;
+            else if (Mathf.Abs(localPosition.z) > Mathf.Abs(localPosition.x) + .2f)
+                localDirection = localPosition.z < 0f ? Vector3.back : Vector3.forward;
+            else
+                localDirection = prefab.transform.InverseTransformDirection(feature.forward);
+            return localDirection.sqrMagnitude >= .01f &&
+                WorldToLotSide(lot, rotation * localDirection) == side;
+        }
+
+        private static bool IsEntranceFeatureName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string value = name.ToLowerInvariant();
+            return value.Contains("door") || value.Contains("entrance") || value.Contains("stair") ||
+                value.Contains("step") || value.Contains("treppe") || value.Contains("escalier") ||
+                value.Contains("scala") || value.Contains("escada") || value.Contains("trap");
+        }
+
+        private static bool TaggedDoorFacesSide(LotUnit lot, BlockData block, GameObject prefab, int side)
+        {
+            SGBlockExtras extras = prefab != null ? prefab.GetComponent<SGBlockExtras>() : null;
+            if (extras?.doors == null || extras.hinges == null) return false;
+            Vector3 outward = SideOutward(lot.data, side);
+            Quaternion rotation = lot.data.lotRotation * Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f);
+            int target = DirectionSide(Quaternion.Inverse(rotation) * outward);
+            int count = Math.Min(extras.doors.Length, extras.hinges.Length);
+            for (int i = 0; i < count; i++)
+            {
+                if (extras.doors[i] == null) continue;
+                Vector3 center = extras.hinges[i] + extras.doors[i].bounds.center;
+                Vector3 local = prefab.transform.InverseTransformPoint(extras.transform.TransformPoint(center));
+                if (DirectionSide(local) == target) return true;
+            }
+            return false;
+        }
+
+        private static List<List<BlockData>> GroundComponents(LotUnit lot)
+        {
+            Dictionary<int, BlockData> cells = new Dictionary<int, BlockData>();
+            foreach (BlockData block in lot.data.blockData)
+            {
+                if (block.floorBLOCK != 0) continue;
+                LotTile tile = lot.GetTileAt(block.x, block.z);
+                if (tile.exists && tile.type == 0) cells[Key(block.x, block.z)] = block;
+            }
+            List<List<BlockData>> result = new List<List<BlockData>>();
+            HashSet<int> visited = new HashSet<int>();
+            foreach (KeyValuePair<int, BlockData> pair in cells)
+            {
+                if (!visited.Add(pair.Key)) continue;
+                List<BlockData> component = new List<BlockData>();
+                Queue<BlockData> queue = new Queue<BlockData>();
+                queue.Enqueue(pair.Value);
+                while (queue.Count > 0)
+                {
+                    BlockData block = queue.Dequeue();
+                    component.Add(block);
+                    Add(block.x - 1, block.z); Add(block.x + 1, block.z);
+                    Add(block.x, block.z - 1); Add(block.x, block.z + 1);
+                }
+                result.Add(component);
+                void Add(int x, int z)
+                {
+                    int key = Key(x, z);
+                    if (cells.TryGetValue(key, out BlockData next) && visited.Add(key)) queue.Enqueue(next);
+                }
+            }
+            return result;
+        }
+
+        private static List<BoundaryEdge> Boundary(List<BlockData> component, HashSet<int> allOccupied)
+        {
+            List<BoundaryEdge> result = new List<BoundaryEdge>();
+            int[] dx = { 0, 0, -1, 1 };
+            int[] dz = { -1, 1, 0, 0 };
+            foreach (BlockData block in component)
+                for (int side = 0; side < 4; side++)
+                    if (!allOccupied.Contains(Key(block.x + dx[side], block.z + dz[side])))
+                        result.Add(new BoundaryEdge { block = block, side = side });
+            return result;
+        }
+
+        private static List<BoundaryEdge> OrderFromRoad(LotUnit lot, List<BlockData> component, List<BoundaryEdge> boundary)
+        {
+            Dictionary<int, int> distance = new Dictionary<int, int>();
+            Dictionary<int, BlockData> cells = new Dictionary<int, BlockData>();
+            foreach (BlockData block in component) cells[Key(block.x, block.z)] = block;
+            Queue<BlockData> queue = new Queue<BlockData>();
+            foreach (BoundaryEdge edge in boundary)
+                if (IsRoadEdge(lot, edge.block, edge.side))
+                {
+                    int key = Key(edge.block.x, edge.block.z);
+                    if (distance.ContainsKey(key)) continue;
+                    distance[key] = 0;
+                    queue.Enqueue(edge.block);
+                }
+            if (queue.Count == 0)
+                foreach (BoundaryEdge edge in boundary)
+                    if (IsAllowedSide(lot, edge.block, edge.side, out _))
+                    {
+                        int key = Key(edge.block.x, edge.block.z);
+                        if (distance.ContainsKey(key)) continue;
+                        distance[key] = 0;
+                        queue.Enqueue(edge.block);
+                    }
+            while (queue.Count > 0)
+            {
+                BlockData block = queue.Dequeue();
+                int nextDistance = distance[Key(block.x, block.z)] + 1;
+                foreach (int key in new[] { Key(block.x - 1, block.z), Key(block.x + 1, block.z), Key(block.x, block.z - 1), Key(block.x, block.z + 1) })
+                    if (cells.TryGetValue(key, out BlockData next) && !distance.ContainsKey(key))
+                    {
+                        distance[key] = nextDistance;
+                        queue.Enqueue(next);
+                    }
+            }
+            List<BoundaryEdge> ordered = new List<BoundaryEdge>(boundary);
+            ordered.Sort((a, b) =>
+            {
+                int da = distance.TryGetValue(Key(a.block.x, a.block.z), out int va) ? va : int.MaxValue;
+                int db = distance.TryGetValue(Key(b.block.x, b.block.z), out int vb) ? vb : int.MaxValue;
+                int compare = da.CompareTo(db);
+                if (compare != 0) return compare;
+                compare = a.block.z.CompareTo(b.block.z);
+                return compare != 0 ? compare : a.block.x.CompareTo(b.block.x);
+            });
+            return ordered;
+        }
+
+        private static bool IsRoadEdge(LotUnit lot, BlockData block, int side)
+        {
+            LotTile adjacent = Adjacent(lot, block, side);
+            if (adjacent.exists) return false;
+            Vector3 outward = SideOutward(lot.data, side);
+            return RoadAtLotEdge(lot.GetTileAt(block.x, block.z).position, outward);
+        }
+
+        private static bool IsAllowedSide(LotUnit lot, BlockData block, int side, out string surface)
+        {
+            LotTile adjacent = Adjacent(lot, block, side);
+            LotTile tile = lot.GetTileAt(block.x, block.z);
+            Vector3 outward = SideOutward(lot.data, side);
+            float cellSize = LotManager._ != null ? LotManager._.cellSize : 6f;
+            Vector3 frontage = adjacent.exists ? adjacent.position : tile.position + outward.normalized * cellSize;
+            bool park = Parks._ != null && Parks._.InBorder(frontage);
+            bool allowed;
+            if (park) { allowed = false; surface = "park"; }
+            else if (adjacent.exists)
+            {
+                TileType type = (TileType)adjacent.type;
+                allowed = type == TileType.ParkingSlot || type == TileType.ParkingAccess || type == TileType.WalkingAccess;
+                surface = type + "(" + adjacent.type + ")";
+            }
+            else
+            {
+                allowed = RoadAtLotEdge(tile.position, outward);
+                surface = "lot edge, road=" + allowed;
+            }
+            return allowed;
+        }
+
+        private static LotTile Adjacent(LotUnit lot, BlockData block, int side)
+        {
+            int[] dx = { 0, 0, -1, 1 };
+            int[] dz = { -1, 1, 0, 0 };
+            return side >= 0 && side < 4 ? lot.GetTileAt(block.x + dx[side], block.z + dz[side]) : default;
+        }
+
+        private static bool RoadAtLotEdge(Vector3 center, Vector3 outward)
+        {
+            float cellSize = LotManager._ != null ? LotManager._.cellSize : 0f;
+            return outward.sqrMagnitude > 0.001f && LotGrid.RoadAhead(center + outward * .5f, outward.normalized, out float gap) && gap <= cellSize;
         }
 
         private static Vector3 SideOutward(LotData data, int side)
@@ -1455,61 +1436,59 @@ namespace KeepStyle
         {
             Vector3[] sides = { Vector3.right, Vector3.forward, Vector3.left, Vector3.back };
             int best = 0;
-            float alignment = Vector3.Dot(direction, sides[0]);
+            float dot = Vector3.Dot(direction, sides[0]);
             for (int i = 1; i < sides.Length; i++)
             {
-                float current = Vector3.Dot(direction, sides[i]);
-                if (current <= alignment) continue;
-                alignment = current;
+                float candidate = Vector3.Dot(direction, sides[i]);
+                if (candidate <= dot) continue;
+                dot = candidate;
                 best = i;
             }
             return best;
         }
 
-        private static int[,] BoundaryDistances(List<BoundaryEdge> boundary)
+        private static int WorldToLotSide(LotUnit lot, Vector3 worldDirection)
         {
-            int count = boundary.Count;
-            List<int>[] neighbors = new List<int>[count];
-            Dictionary<long, List<int>> vertices = new Dictionary<long, List<int>>();
-            for (int i = 0; i < count; i++)
+            worldDirection = Vector3.ProjectOnPlane(worldDirection, Vector3.up).normalized;
+            int best = 0;
+            float bestDot = float.NegativeInfinity;
+            for (int side = 0; side < 4; side++)
             {
-                neighbors[i] = new List<int>();
-                AddVertex(vertices, boundary[i].ax, boundary[i].az, i);
-                AddVertex(vertices, boundary[i].bx, boundary[i].bz, i);
+                Vector3 outward = Vector3.ProjectOnPlane(SideOutward(lot.data, side), Vector3.up).normalized;
+                float dot = Vector3.Dot(worldDirection, outward);
+                if (dot <= bestDot) continue;
+                bestDot = dot;
+                best = side;
             }
-            foreach (List<int> touching in vertices.Values)
-                foreach (int left in touching)
-                    foreach (int right in touching)
-                        if (left != right && !neighbors[left].Contains(right)) neighbors[left].Add(right);
-
-            int[,] distances = new int[count, count];
-            for (int start = 0; start < count; start++)
-            {
-                for (int i = 0; i < count; i++) distances[start, i] = int.MaxValue;
-                Queue<int> pending = new Queue<int>();
-                distances[start, start] = 0;
-                pending.Enqueue(start);
-                while (pending.Count > 0)
-                {
-                    int current = pending.Dequeue();
-                    foreach (int next in neighbors[current])
-                    {
-                        if (distances[start, next] != int.MaxValue) continue;
-                        distances[start, next] = distances[start, current] + 1;
-                        pending.Enqueue(next);
-                    }
-                }
-            }
-            return distances;
+            return best;
         }
 
-        private static void AddVertex(Dictionary<long, List<int>> vertices, int x, int z, int edge)
+        private static Vector3 FaceVector(int face)
         {
-            long key = ((long)(x + 128) << 32) | (uint)(z + 128);
-            if (!vertices.TryGetValue(key, out List<int> touching)) vertices[key] = touching = new List<int>();
-            touching.Add(edge);
+            switch (face)
+            {
+                case 0: return Vector3.right;
+                case 1: return Vector3.forward;
+                case 2: return Vector3.left;
+                default: return Vector3.back;
+            }
         }
 
+        private static string LocalFaceName(int face)
+        {
+            return face == 0 ? "+X" : face == 1 ? "+Z" : face == 2 ? "-X" : "-Z";
+        }
+
+        private static string Surface(LotUnit lot, BlockData block, int side)
+        {
+            LotTile adjacent = Adjacent(lot, block, side);
+            if (adjacent.exists) return ((TileType)adjacent.type) + "(" + adjacent.type + ")";
+            return "lot-edge road=" + RoadAtLotEdge(lot.GetTileAt(block.x, block.z).position, SideOutward(lot.data, side));
+        }
+
+        private static int Key(int x, int z) => ((x + 128) << 8) | (z + 128);
+        private static bool SameCell(BlockData a, BlockData b) => a.x == b.x && a.z == b.z;
+        private static string Cell(BlockData block) => "(" + block.x + "," + block.z + ")";
+        private static string SideName(int side) => side == 0 ? "z-" : side == 1 ? "z+" : side == 2 ? "x-" : "x+";
     }
 }
-

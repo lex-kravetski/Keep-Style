@@ -24,6 +24,7 @@ namespace KeepStyle
         {
             public bool allowShorterSteppedBuildings;
             public bool fixEntrances = true;
+            public bool fixSetADoors = true;
         }
 
 
@@ -208,25 +209,6 @@ namespace KeepStyle
             public int index;
         }
 
-        private sealed class DoorDiagnosticRequest
-        {
-            public GameObject prefab;
-            public Material material;
-            public string imagePath;
-            public string reportPath;
-            public string report;
-            public Vector3 center;
-            public Vector3 outward;
-        }
-
-        internal sealed class DoorDiagnosticView
-        {
-            public Vector3 center;
-            public Vector3 outward;
-            public float width;
-            public float height;
-        }
-
         private sealed class StyleTooltipPreview
         {
             public RectTransform panel;
@@ -281,8 +263,6 @@ namespace KeepStyle
         private readonly Dictionary<string, Sprite> stylePreviewCache = new Dictionary<string, Sprite>();
         private readonly Dictionary<string, List<Action<Sprite>>> stylePreviewCallbacks = new Dictionary<string, List<Action<Sprite>>>();
         private readonly Queue<StylePreviewRequest> stylePreviewQueue = new Queue<StylePreviewRequest>();
-        private readonly Queue<DoorDiagnosticRequest> doorDiagnosticQueue = new Queue<DoorDiagnosticRequest>();
-        private readonly HashSet<string> doorDiagnosticViews = new HashSet<string>();
         private static Sprite roundedPreviewMask;
         private static Sprite selectedPreviewOutline;
         private static Sprite collapsedGroupArrow;
@@ -292,8 +272,6 @@ namespace KeepStyle
         private int constructionRevision;
         private StylePicker stylePicker;
         private bool stylePreviewQueueRunning;
-        private bool doorDiagnosticQueueRunning;
-        private int doorDiagnosticCount;
         private static int contextFrame = -1;
         private static LotDesigner contextDesigner;
         private static string cachedContext;
@@ -317,7 +295,6 @@ namespace KeepStyle
             Instance = this;
             LotDoorAccessPatch.BeginLogSession();
             CleanupOldPreviewCache();
-            CleanupDoorDiagnostics();
             settings = SGModSettings.Load<Settings>(this) ?? new Settings();
             LoadPersistentData();
             SaveKeepStyleJson();
@@ -350,289 +327,6 @@ namespace KeepStyle
             }
         }
 
-        private void CleanupDoorDiagnostics()
-        {
-            string folder = Path.Combine(SettingsFolder, "door-diagnostics");
-            int removed = 0;
-            int failed = 0;
-            try
-            {
-                if (Directory.Exists(folder))
-                {
-                    foreach (string path in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
-                    {
-                        try
-                        {
-                            File.Delete(path);
-                            removed++;
-                        }
-                        catch (IOException) { failed++; }
-                        catch (UnauthorizedAccessException) { failed++; }
-                    }
-                }
-                else Directory.CreateDirectory(folder);
-            }
-            catch (IOException) { failed++; }
-            catch (UnauthorizedAccessException) { failed++; }
-            LotDoorAccessPatch.WriteDoorLog("door-diagnostics cleanup removedFiles=" + removed + " failed=" + failed);
-        }
-
-        internal void QueueDoorDiagnostic(GameObject prefab, Material material, string report, IList<DoorDiagnosticView> views)
-        {
-            if (prefab == null || views == null || views.Count == 0) return;
-            string folder = Path.Combine(SettingsFolder, "door-diagnostics");
-            string safeName = prefab.name;
-            foreach (char invalid in Path.GetInvalidFileNameChars()) safeName = safeName.Replace(invalid, '_');
-            foreach (DoorDiagnosticView view in views)
-            {
-                if (doorDiagnosticCount >= 48) break;
-                if (view == null || view.outward.sqrMagnitude < 0.9f) continue;
-                Vector3 normal = view.outward.normalized;
-                string key = prefab.GetInstanceID() + ":" + Mathf.RoundToInt(normal.x) + ":" + Mathf.RoundToInt(normal.z) + ":" +
-                    Mathf.RoundToInt(view.center.x * 2f) + ":" + Mathf.RoundToInt(view.center.y * 2f) + ":" + Mathf.RoundToInt(view.center.z * 2f);
-                if (!doorDiagnosticViews.Add(key)) continue;
-                doorDiagnosticCount++;
-
-                string side = Mathf.Abs(normal.x) > Mathf.Abs(normal.z)
-                    ? (normal.x > 0f ? "xplus" : "xminus")
-                    : (normal.z > 0f ? "zplus" : "zminus");
-                string stem = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-" + safeName + "-" + side + "-" + doorDiagnosticCount.ToString("D2", CultureInfo.InvariantCulture);
-                string imagePath = Path.Combine(folder, stem + ".png");
-                string reportPath = Path.Combine(folder, stem + ".txt");
-                string fullReport = "prefab=" + prefab.name + Environment.NewLine +
-                    "renderMaterial=" + (material != null ? material.name + " shader=" + (material.shader != null ? material.shader.name : "<null>") : "<none>") + Environment.NewLine +
-                    "captureMaterial=SGModPropAtlas.PreviewMaterial" + Environment.NewLine +
-                    "capture=near-frontal facade crop; camera offset reveals shallow balcony depth" + Environment.NewLine +
-                    "image=" + Path.GetFileName(imagePath) + Environment.NewLine +
-                    "candidateCenter=" + view.center.ToString("F3") + Environment.NewLine +
-                    "candidateOutward=" + normal.ToString("F3") + Environment.NewLine +
-                    "candidateWidth=" + view.width.ToString("F3") + " candidateHeight=" + view.height.ToString("F3") + Environment.NewLine +
-                    BuildDoorPrefabNameInventory(prefab) + report;
-                try
-                {
-                    Directory.CreateDirectory(folder);
-                    File.WriteAllText(reportPath, fullReport);
-                }
-                catch (Exception) { }
-
-                doorDiagnosticQueue.Enqueue(new DoorDiagnosticRequest
-                {
-                    prefab = prefab,
-                    material = material,
-                    imagePath = imagePath,
-                    reportPath = reportPath,
-                    report = fullReport,
-                    center = view.center,
-                    outward = normal
-                });
-            }
-
-            UIPreviewGenerator generator = UIPreviewGenerator._;
-            if (generator != null && doorDiagnosticQueue.Count > 0 && !doorDiagnosticQueueRunning)
-                generator.StartCoroutine(ProcessDoorDiagnosticQueue());
-        }
-
-        private static string BuildDoorPrefabNameInventory(GameObject prefab)
-        {
-            StringBuilder result = new StringBuilder("prefab-name-inventory:").AppendLine();
-            if (prefab == null) return result.AppendLine("  prefab unavailable").ToString();
-            Transform[] transforms = prefab.GetComponentsInChildren<Transform>(true);
-            int listed = 0;
-            foreach (Transform item in transforms)
-            {
-                if (item == null || listed >= 128) break;
-                MeshFilter filter = item.GetComponent<MeshFilter>();
-                Renderer renderer = item.GetComponent<Renderer>();
-                PropObject prop = item.GetComponent<PropObject>();
-                if (item != prefab.transform && filter == null && renderer == null && prop == null) continue;
-                result.Append("  object=").Append(GetTransformPath(item))
-                    .Append(" mesh=").Append(filter?.sharedMesh != null ? filter.sharedMesh.name : "-");
-                if (renderer != null)
-                {
-                    Material[] materials = renderer.sharedMaterials;
-                    result.Append(" materials=");
-                    for (int i = 0; i < materials.Length; i++)
-                    {
-                        if (i > 0) result.Append(',');
-                        result.Append(materials[i] != null ? materials[i].name : "-");
-                    }
-                }
-                if (prop != null)
-                    result.Append(" propType=").Append(prop.propType)
-                        .Append(" propSpace=").Append(prop.space)
-                        .Append(" propPosition=").Append(prop.position.ToString("F3"));
-                result.AppendLine();
-                listed++;
-            }
-
-            SGBlockExtras extras = prefab.GetComponent<SGBlockExtras>();
-            if (extras == null) result.AppendLine("  SGBlockExtras=none");
-            else
-            {
-                int doorCount = extras.doors?.Length ?? 0;
-                result.Append("  SGBlockExtras doorMeshes=").Append(doorCount).AppendLine();
-                for (int i = 0; i < doorCount; i++)
-                    result.Append("    door[").Append(i).Append("]=").Append(extras.doors[i] != null ? extras.doors[i].name : "-")
-                        .Append(" hinge=").Append(extras.hinges != null && i < extras.hinges.Length ? extras.hinges[i].ToString("F3") : "-")
-                        .AppendLine();
-            }
-            if (listed < transforms.Length) result.Append("  listed=").Append(listed).Append(" totalTransforms=").Append(transforms.Length).AppendLine();
-            return result.ToString();
-        }
-
-        private static string GetTransformPath(Transform item)
-        {
-            if (item == null) return "-";
-            string path = item.name;
-            Transform parent = item.parent;
-            while (parent != null)
-            {
-                path = parent.name + "/" + path;
-                parent = parent.parent;
-            }
-            return path;
-        }
-
-        private IEnumerator ProcessDoorDiagnosticQueue()
-        {
-            doorDiagnosticQueueRunning = true;
-            while (doorDiagnosticQueue.Count > 0)
-            {
-                DoorDiagnosticRequest request = doorDiagnosticQueue.Dequeue();
-                yield return CaptureDoorDiagnosticPreview(request);
-                yield return null;
-            }
-            doorDiagnosticQueueRunning = false;
-        }
-
-        private IEnumerator CaptureDoorDiagnosticPreview(DoorDiagnosticRequest request)
-        {
-            yield return null;
-            if (request?.prefab == null) yield break;
-            GameObject clone = null;
-            GameObject cameraObject = null;
-            GameObject lightObject = null;
-            Camera camera = null;
-            Material diagnosticMaterial = null;
-            RenderTexture target = null;
-            Texture2D texture = null;
-            RenderTexture previous = RenderTexture.active;
-            Color previousAmbient = RenderSettings.ambientLight;
-            AmbientMode previousAmbientMode = RenderSettings.ambientMode;
-            try
-            {
-                clone = UnityEngine.Object.Instantiate(request.prefab);
-                clone.name = "Keep Style door diagnostic";
-                clone.transform.position = Vector3.zero;
-                clone.transform.rotation = Quaternion.identity;
-                SetDiagnosticLayer(clone.transform, 30);
-                if (request.material != null)
-                {
-                    diagnosticMaterial = CreateDoorDiagnosticPreviewMaterial(request.material);
-                    if (diagnosticMaterial != null)
-                    {
-                        foreach (Renderer renderer in clone.GetComponentsInChildren<Renderer>(true))
-                        {
-                            if (renderer == null) continue;
-                            Material[] materials = renderer.sharedMaterials;
-                            if (materials == null || materials.Length == 0) continue;
-                            for (int i = 0; i < materials.Length; i++) materials[i] = diagnosticMaterial;
-                            renderer.sharedMaterials = materials;
-                        }
-                    }
-                    else LotDoorAccessPatch.WriteDoorLog("door-diagnostic preview material unavailable source=" + request.material.name);
-                }
-                foreach (LODGroup lodGroup in clone.GetComponentsInChildren<LODGroup>(true)) lodGroup.ForceLOD(0);
-
-                Vector3 center = clone.transform.TransformPoint(request.center);
-                Vector3 outward = request.outward.normalized;
-                cameraObject = new GameObject("Keep Style door diagnostic camera") { hideFlags = HideFlags.HideAndDontSave };
-                camera = cameraObject.AddComponent<Camera>();
-                HDAdditionalCameraData hdCamera = cameraObject.AddComponent<HDAdditionalCameraData>();
-                hdCamera.volumeLayerMask = 3;
-                camera.orthographic = true;
-                camera.orthographicSize = 1.8f;
-                camera.aspect = 4f / 3f;
-                camera.nearClipPlane = 0.05f;
-                camera.farClipPlane = 25f;
-                camera.clearFlags = CameraClearFlags.SolidColor;
-                camera.backgroundColor = new Color(0.12f, 0.13f, 0.15f, 1f);
-                camera.cullingMask = 1 << 30;
-                Vector3 cameraRight = Vector3.Cross(Vector3.up, outward).normalized;
-                Vector3 cameraPosition = center + outward * 12f + cameraRight * 2.5f;
-                camera.transform.position = cameraPosition;
-                camera.transform.rotation = Quaternion.LookRotation(center - cameraPosition, Vector3.up);
-
-                lightObject = new GameObject("Keep Style door diagnostic light") { hideFlags = HideFlags.HideAndDontSave };
-                Light keyLight = lightObject.AddComponent<Light>();
-                keyLight.type = LightType.Directional;
-                keyLight.intensity = 1.15f;
-                keyLight.color = Color.white;
-                keyLight.shadows = LightShadows.None;
-                lightObject.transform.rotation = Quaternion.LookRotation(new Vector3(0.25f, -1f, -0.35f));
-                RenderSettings.ambientMode = AmbientMode.Flat;
-                RenderSettings.ambientLight = new Color(0.52f, 0.52f, 0.52f, 1f);
-
-                target = new RenderTexture(768, 576, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
-                camera.targetTexture = target;
-                camera.allowHDR = true;
-                camera.Render();
-                RenderTexture.active = target;
-                texture = new Texture2D(768, 576, TextureFormat.RGBA32, false, false);
-                texture.ReadPixels(new Rect(0, 0, 768, 576), 0, 0, false);
-                texture.Apply(false, false);
-                Directory.CreateDirectory(Path.GetDirectoryName(request.imagePath));
-                File.WriteAllBytes(request.imagePath, texture.EncodeToPNG());
-                LotDoorAccessPatch.WriteDoorLog("door-diagnostic saved prefab=" + request.prefab.name + " front=" + Path.GetFileName(request.imagePath));
-            }
-            catch (Exception exception)
-            {
-                LotDoorAccessPatch.WriteDoorLog("door-diagnostic failed prefab=" + (request?.prefab != null ? request.prefab.name : "<destroyed>") + " reason=" + exception.GetType().Name + ":" + exception.Message);
-            }
-            finally
-            {
-                RenderTexture.active = previous;
-                if (camera != null) camera.targetTexture = null;
-                if (target != null) target.Release();
-                if (texture != null) UnityEngine.Object.Destroy(texture);
-                if (target != null) UnityEngine.Object.Destroy(target);
-                if (diagnosticMaterial != null) UnityEngine.Object.Destroy(diagnosticMaterial);
-                if (clone != null) UnityEngine.Object.Destroy(clone);
-                if (cameraObject != null) UnityEngine.Object.Destroy(cameraObject);
-                if (lightObject != null) UnityEngine.Object.Destroy(lightObject);
-                RenderSettings.ambientLight = previousAmbient;
-                RenderSettings.ambientMode = previousAmbientMode;
-            }
-        }
-
-        private static void SetDiagnosticLayer(Transform root, int layer)
-        {
-            if (root == null) return;
-            root.gameObject.layer = layer;
-            for (int i = 0; i < root.childCount; i++) SetDiagnosticLayer(root.GetChild(i), layer);
-        }
-
-        private static Material CreateDoorDiagnosticPreviewMaterial(Material source)
-        {
-            if (source == null) return null;
-            Type atlasType = AccessTools.TypeByName("SGModPropAtlas");
-            MethodInfo create = atlasType != null
-                ? AccessTools.Method(atlasType, "PreviewMaterial", new[]
-                    { typeof(string), typeof(Texture), typeof(Texture), typeof(Texture), typeof(Vector2), typeof(Vector2) })
-                : null;
-            if (create == null) return null;
-            return create.Invoke(null, new object[]
-            {
-                "Keep Style door diagnostic preview",
-                source.GetTexture("_BaseColorMap"),
-                source.GetTexture("_NormalMap"),
-                source.GetTexture("_MaskMap"),
-                source.GetTextureScale("_BaseColorMap"),
-                source.GetTextureOffset("_BaseColorMap")
-            }) as Material;
-        }
-
-
         public override void OnSettingsUI(SGModSettingsUI ui)
         {
             ui.AddHeader("Keep Style");
@@ -644,6 +338,11 @@ namespace KeepStyle
             ui.AddToggle("Fix Entrances", settings.fixEntrances, enabled =>
             {
                 settings.fixEntrances = enabled;
+                SGModSettings.Save(this, settings);
+            });
+            ui.AddToggle("Fix SetA Doors", settings.fixSetADoors, enabled =>
+            {
+                settings.fixSetADoors = enabled;
                 SGModSettings.Save(this, settings);
             });
         }
@@ -1022,7 +721,7 @@ namespace KeepStyle
         {
             if (designer == null || !designer.isActiveAndEnabled) return false;
             if (LotTool._ == null || LotTool._.lotDesigner != designer) return false;
-            return Census._ == null || !Census._.gameObject.activeInHierarchy;
+            return true;
         }
 
         private static int ZoneType(RCI zone)
@@ -3260,10 +2959,18 @@ namespace KeepStyle
                 else pendingStyles[lot.data.lotIndex] = updated;
                 appliedConstructionRevisions[lot] = constructionRevision;
             }
-            if (registered && keepStyles.TryGetValue(lot.data.lotIndex, out string fixedStyle)) wanted = fixedStyle;
-            else if (registered && pendingStyles.TryGetValue(lot.data.lotIndex, out string pendingStyle)) wanted = pendingStyle;
+            if (registered && keepStyles.TryGetValue(lot.data.lotIndex, out string fixedStyle))
+            {
+                wanted = fixedStyle;
+            }
+            else if (registered && pendingStyles.TryGetValue(lot.data.lotIndex, out string pendingStyle))
+            {
+                wanted = pendingStyle;
+            }
             else if (!registered && LotTool._ != null && IsConstructionMenuActive(LotTool._.lotDesigner))
+            {
                 wanted = GetConstructionStyle(LotTool._.lotDesigner.selectedRCI);
+            }
             else if (registered && lot.data.state == LotState.Provisional && LotTool._ != null && IsConstructionMenuActive(LotTool._.lotDesigner) &&
                 lotContexts.TryGetValue(lot.data.lotIndex, out string context) &&
                 string.Equals(context, ConstructionContext(LotTool._.lotDesigner), StringComparison.Ordinal))
@@ -3297,6 +3004,36 @@ namespace KeepStyle
             {
                 ApplyPaletteToLotData(lot, savedPalette);
                 ApplyColorChoiceToLotData(lot, savedPalette, savedColors);
+            }
+        }
+
+        // Keep the style choice on the game's normal construction path. The
+        // entrance patch copies ConstructBlockData when it replaces that body,
+        // and invokes this hook itself after PickStyles in that path.
+        [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.ConstructBlockData))]
+        private static class ConstructBlockDataStylePatch
+        {
+            private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+            {
+                MethodInfo pickStyles = AccessTools.Method(typeof(LotBuilding), nameof(LotBuilding.PickStyles));
+                MethodInfo applyStyle = AccessTools.Method(typeof(ConstructBlockDataStylePatch), nameof(ApplySelectedStyle));
+                int matches = 0;
+                foreach (CodeInstruction instruction in instructions)
+                {
+                    yield return instruction;
+                    if (!instruction.Calls(pickStyles)) continue;
+                    matches++;
+                    yield return new CodeInstruction(OpCodes.Ldarg_1);
+                    yield return new CodeInstruction(OpCodes.Call, applyStyle);
+                }
+                if (matches != 1)
+                    throw new InvalidOperationException("Expected one PickStyles call in ConstructBlockData; found " + matches);
+            }
+
+            private static void ApplySelectedStyle(LotUnit lot)
+            {
+                try { Instance?.ApplyStyleAfterOriginalPick(lot); }
+                catch (Exception) { }
             }
         }
 
@@ -3970,33 +3707,6 @@ namespace KeepStyle
                 steppedSectionContextLot = __state.lot;
                 steppedSectionContextFloors = __state.floors;
                 return __exception;
-            }
-        }
-
-        [HarmonyPatch(typeof(LotBuilding), nameof(LotBuilding.ConstructBlockData))]
-        private static class ConstructBlockDataPatch
-        {
-            private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
-            {
-                var pickStyles = AccessTools.Method(typeof(LotBuilding), nameof(LotBuilding.PickStyles));
-                var applyStyle = AccessTools.Method(typeof(ConstructBlockDataPatch), nameof(ApplySelectedStyle));
-                int matches = 0;
-                foreach (CodeInstruction instruction in instructions)
-                {
-                    yield return instruction;
-                    if (!instruction.Calls(pickStyles)) continue;
-                    matches++;
-                    yield return new CodeInstruction(OpCodes.Ldarg_1);
-                    yield return new CodeInstruction(OpCodes.Call, applyStyle);
-                }
-                if (matches != 1)
-                    throw new InvalidOperationException("Expected one PickStyles call in ConstructBlockData; found " + matches);
-            }
-
-            private static void ApplySelectedStyle(LotUnit lu)
-            {
-                try { Instance?.ApplyStyleAfterOriginalPick(lu); }
-                catch (Exception) { }
             }
         }
 
