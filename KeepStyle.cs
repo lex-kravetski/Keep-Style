@@ -294,6 +294,8 @@ namespace KeepStyle
         {
             Instance = this;
             LotDoorAccessPatch.BeginLogSession();
+            LotDoorAccessPatch.WriteLog("session-start module=" + typeof(KeepStyleMod).Assembly.ManifestModule.ModuleVersionId +
+                " diagnostics=" + LotDoorAccessPatch.LoggingEnabledForDiagnostics);
             CleanupOldPreviewCache();
             settings = SGModSettings.Load<Settings>(this) ?? new Settings();
             LoadPersistentData();

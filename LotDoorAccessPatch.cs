@@ -11,12 +11,16 @@ namespace KeepStyle
 {
     internal static class LotDoorAccessPatch
     {
+        private const bool EnableDoorDecisionLogging = false;
+        internal static bool LoggingEnabledForDiagnostics => EnableDoorDecisionLogging;
         private static Mesh setADoorPairMesh;
         private static Mesh setADoorPairG1Mesh;
 
         private sealed class ConstructionPlan
         {
             public readonly Dictionary<int, byte> rowOverrides = new Dictionary<int, byte>();
+            public readonly Dictionary<int, byte> shapeOverrides = new Dictionary<int, byte>();
+            public readonly Dictionary<int, byte> rotationOverrides = new Dictionary<int, byte>();
             public readonly Dictionary<int, int> setADoorSides = new Dictionary<int, int>();
             public readonly HashSet<int> loggedAppliedRowOverrides = new HashSet<int>();
             public Set style;
@@ -105,6 +109,12 @@ namespace KeepStyle
 
         internal static void BeginLogSession()
         {
+            BeginLogSession(EnableDoorDecisionLogging);
+        }
+
+        private static void BeginLogSession(bool enabled)
+        {
+            if (!enabled) return;
             try
             {
                 string folder = KeepStyleMod.Instance?.DoorLogFolder;
@@ -117,6 +127,12 @@ namespace KeepStyle
 
         internal static void WriteLog(string message)
         {
+            WriteLog(message, EnableDoorDecisionLogging);
+        }
+
+        private static void WriteLog(string message, bool enabled)
+        {
+            if (!enabled) return;
             try
             {
                 string folder = KeepStyleMod.Instance?.DoorLogFolder;
@@ -178,7 +194,9 @@ namespace KeepStyle
                 try
                 {
                     plans.Remove(lu);
-                    plans.Add(lu, BuildPlan(lu, __instance));
+                    ConstructionPlan plan = BuildPlan(lu, __instance);
+                    ApplyRotationOverrides(__instance, lu, plan);
+                    plans.Add(lu, plan);
                 }
                 catch (Exception)
                 {
@@ -214,7 +232,7 @@ namespace KeepStyle
                 if (lu.isHouse)
                     result = !tileAt.buildingEntrance
                         ? (byte)Utils.ToV2Int(tileAt.position).GetDeterministicR(0, 4)
-                        : HouseEntranceSection(tileAt);
+                        : HouseEntranceSection(tileAt.shape[tileAt.level], tileAt.rotation[tileAt.level], tileAt.position);
                 if (lu.rci == RCI.S)
                     result = (byte)(floorBLOCK == 0
                         ? (!tileAt.buildingEntrance ? lu.data.set[4] : Set.ServiceEntranceSubSet)
@@ -469,11 +487,11 @@ namespace KeepStyle
             triangles.Add(start); triangles.Add(start + 2); triangles.Add(start + 3);
         }
 
-        private static byte HouseEntranceSection(LotTile tile)
+        private static byte HouseEntranceSection(int shape, int rotation, Vector3 position)
         {
-            if (tile.shape[tile.level] == 1)
-                return tile.rotation[tile.level] == 3 ? (byte)5 : (byte)4;
-            return (byte)Utils.ToV2Int(tile.position).GetDeterministicR(4, 6);
+            if (shape == 1)
+                return rotation == 3 ? (byte)5 : (byte)4;
+            return (byte)Utils.ToV2Int(position).GetDeterministicR(4, 6);
         }
 
         private static ConstructionPlan BuildPlan(LotUnit lot, LotBuilding building)
@@ -497,6 +515,12 @@ namespace KeepStyle
                 rci = lot.rci.ToString(),
                 style = style.name
             };
+
+            if (!IsBuiltInEntranceFixStyle(style) || KeepStyleMod.Instance?.settings?.fixEntrances != true)
+                return plan;
+            WriteLog(string.Empty);
+            WriteLog("plan-start lot=" + log.lot + " zone=" + log.zone + " rci=" + log.rci +
+                " style=" + log.style);
             int componentNumber = 0;
             foreach (List<BlockData> component in components)
             {
@@ -512,36 +536,51 @@ namespace KeepStyle
                     if (ResolveSectionDoorInfo(lot, style, block, current, prefab, plan).sideMask == 0) continue;
 
                     int beforeCost = CountForbiddenExits(lot, style, block, prefab, current, boundary, plan, out int beforeExits);
-                    int chosenRow = ChooseBestSectionRow(lot, style, block, current, boundary, plan);
-                    GameObject chosenPrefab = style.GetSubSetOrNull(chosenRow, block.shape);
+                    ChooseBestSection(lot, style, block, current, boundary, plan,
+                        out int chosenRow, out byte chosenShape, out byte chosenRotation);
+                    BlockData chosenBlock = block;
+                    chosenBlock.shape = chosenShape;
+                    chosenBlock.rotationY = chosenRotation;
+                    GameObject chosenPrefab = style.GetSubSetOrNull(chosenRow, chosenShape);
                     int afterCost = chosenRow >= 0
-                        ? CountForbiddenExits(lot, style, block, chosenPrefab, chosenRow, boundary, plan, out _)
+                        ? CountForbiddenExits(lot, style, chosenBlock, chosenPrefab, chosenRow, boundary, plan, out _)
                         : int.MaxValue;
                     if (chosenRow >= 0 && chosenRow != current)
                     {
                         plan.rowOverrides[Key(block.x, block.z)] = (byte)chosenRow;
-                        StoreSectionLabel(lot, decision, style, block, (byte)chosenRow, plan);
                     }
+                    if (chosenShape != block.shape)
+                        plan.shapeOverrides[Key(block.x, block.z)] = chosenShape;
+                    if (chosenRotation != block.rotationY)
+                        plan.rotationOverrides[Key(block.x, block.z)] = chosenRotation;
+                    if (chosenRow != current || chosenShape != block.shape || chosenRotation != block.rotationY)
+                        StoreSectionLabel(lot, decision, style, chosenBlock, (byte)chosenRow, plan);
                     int labelKey = Key(block.x, block.z);
                     if (decision.sectionLabels.TryGetValue(labelKey, out string sectionLabel))
                         decision.sectionLabels[labelKey] = sectionLabel + " choice=" + current + "->" + chosenRow +
+                            " shape=" + (Shape)block.shape + "->" + (Shape)chosenShape +
+                            " rot=" + DataConverter.ByteToRotation(block.rotationY).ToString("0") + "->" +
+                            DataConverter.ByteToRotation(chosenRotation).ToString("0") +
                             " forbiddenCost=" + beforeCost + "->" + afterCost + " exits=" + beforeExits +
-                            (beforeCost > 0 ? " candidates=[" + CandidateRowSummary(lot, style, block, boundary, plan) + "]" : "");
+                            (beforeCost > 0 ? " candidates=[" + CandidateOrientationSummary(lot, style, block, boundary, plan) + "]" : "");
                 }
 
                 foreach (BlockData block in component)
                 {
                     int key = Key(block.x, block.z);
+                    BlockData effectiveBlock = block;
+                    if (plan.shapeOverrides.TryGetValue(key, out byte shaped)) effectiveBlock.shape = shaped;
+                    if (plan.rotationOverrides.TryGetValue(key, out byte rotated)) effectiveBlock.rotationY = rotated;
                     int row = plan.rowOverrides.TryGetValue(key, out byte planned)
                         ? planned : building.GetSubSet(lot, 0, block);
-                    GameObject prefab = style.GetSubSetOrNull(row, block.shape);
-                    SectionDoorInfo doorInfo = ResolveSectionDoorInfo(lot, style, block, row, prefab, plan);
+                    GameObject prefab = style.GetSubSetOrNull(row, effectiveBlock.shape);
+                    SectionDoorInfo doorInfo = ResolveSectionDoorInfo(lot, style, effectiveBlock, row, prefab, plan);
                     if (!doorInfo.requiresSyntheticDoor) continue;
                     BoundaryEdge selectedEdge = boundary.Find(edge => SameCell(edge.block, block) &&
                         edge.side == doorInfo.syntheticSide);
                     if (selectedEdge == null) continue;
                     plan.setADoorSides[key] = doorInfo.syntheticSide;
-                    StoreSectionLabel(lot, decision, style, block, (byte)row, plan);
+                    StoreSectionLabel(lot, decision, style, effectiveBlock, (byte)row, plan);
                 }
 
                 if (HasEntrance(lot, style, component, plan, building)) continue;
@@ -559,13 +598,68 @@ namespace KeepStyle
                 foreach (BlockData block in component)
                 {
                     int key = Key(block.x, block.z);
+                    BlockData effectiveBlock = block;
+                    if (plan.shapeOverrides.TryGetValue(key, out byte shaped)) effectiveBlock.shape = shaped;
+                    if (plan.rotationOverrides.TryGetValue(key, out byte rotated)) effectiveBlock.rotationY = rotated;
                     int row = plan.rowOverrides.TryGetValue(key, out byte planned)
                         ? planned : building.GetSubSet(lot, 0, block);
-                    StoreSectionLabel(lot, decision, style, block, (byte)row, plan);
+                    StoreSectionLabel(lot, decision, style, effectiveBlock, (byte)row, plan);
                 }
             }
             Flush(log);
             return plan;
+        }
+
+        private static void ApplyRotationOverrides(LotBuilding building, LotUnit lot, ConstructionPlan plan)
+        {
+            if (building == null || lot?.data?.blockData == null || plan == null ||
+                (plan.rotationOverrides.Count == 0 && plan.shapeOverrides.Count == 0)) return;
+            HashSet<int> applied = new HashSet<int>();
+            foreach (KeyValuePair<int, byte> entry in plan.rotationOverrides)
+            {
+                int x = (entry.Key >> 8) - 128;
+                int z = (entry.Key & 255) - 128;
+                if (x < 0 || x >= lot.data.xSize || z < 0 || z >= lot.data.zSize) continue;
+                LotTile tile = lot.data.grid[x, z];
+                if (tile.rotation == null || tile.rotation.Length == 0) continue;
+                tile.rotation[0] = entry.Value;
+                lot.data.grid[x, z] = tile;
+                if (applied.Add(entry.Key))
+                {
+                    WriteLog("rotation-plan lot=" + lot.data.lotIndex + " cell=" + x + "," + z +
+                        " chosenRotation=" + DataConverter.ByteToRotation(entry.Value).ToString("0") +
+                        " style=" + plan.style?.name);
+                }
+            }
+            // Rebuild the construction blocks through the game's own converter
+            // so every block receives the same shape/rotation snapshot as vanilla.
+            lot.data.blockData = building.BlockDataOf(lot);
+            for (int i = 0; i < lot.data.blockData.Length; i++)
+            {
+                BlockData block = lot.data.blockData[i];
+                if (block.floorBLOCK != 0) continue;
+                int key = Key(block.x, block.z);
+                bool changed = false;
+                if (plan.rotationOverrides.TryGetValue(key, out byte rotation))
+                {
+                    block.rotationY = rotation;
+                    changed = true;
+                }
+                if (plan.shapeOverrides.TryGetValue(key, out byte shape))
+                {
+                    block.shape = shape;
+                    changed = true;
+                }
+                if (!changed) continue;
+                lot.data.blockData[i] = block;
+                if (plan.rotationOverrides.ContainsKey(key) || plan.shapeOverrides.ContainsKey(key))
+                    WriteLog("rotation-applied lot=" + lot.data.lotIndex + " cell=" + block.x + "," + block.z +
+                        " shape=" + (Shape)block.shape + " rotation=" +
+                        DataConverter.ByteToRotation(block.rotationY).ToString("0") +
+                        " prefab=" + plan.style?.GetSubSetOrNull(
+                            plan.rowOverrides.TryGetValue(key, out byte row) ? row : 0, block.shape)?.name +
+                        " style=" + plan.style?.name);
+            }
         }
 
         private static void StoreSectionLabel(LotUnit lot, BuildingDecision building, Set style, BlockData block,
@@ -651,11 +745,10 @@ namespace KeepStyle
             int row, GameObject prefab, ConstructionPlan plan)
         {
             int key = Key(block.x, block.z);
+            if (plan != null && plan.rotationOverrides.TryGetValue(key, out byte plannedRotation))
+                block.rotationY = plannedRotation;
             if (plan != null && plan.setADoorSides.TryGetValue(key, out int plannedSetADoorSide))
                 return new SectionDoorInfo { sideMask = 1 << plannedSetADoorSide };
-
-            if (TryResolveDutchCanalSection(lot, style, block, row, prefab, out int dutchMask))
-                return new SectionDoorInfo { sideMask = dutchMask };
 
             if (TryResolveSyntheticDoor(lot, style, block, prefab, out int syntheticSide))
                 return new SectionDoorInfo
@@ -695,65 +788,6 @@ namespace KeepStyle
             return side >= 0 && side < 4;
         }
 
-        private static bool TryResolveDutchCanalSection(LotUnit lot, Set style, BlockData block,
-            int row, GameObject prefab, out int sideMask)
-        {
-            sideMask = 0;
-            if (style == null || style.contentID != "ebf4c8a72e8146d682ab47548ed32169/StyleDutchCanal") return false;
-
-            Quaternion rotation = lot.data.lotRotation *
-                Quaternion.Euler(0f, DataConverter.ByteToRotation(block.rotationY), 0f);
-            bool threeSidedDoorPrefab =
-                (row == 1 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s1_L") ||
-                (row == 5 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s5_L") ||
-                (row == 3 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s3_L") ||
-                (row == 0 && block.shape == (byte)Shape.U && prefab != null && prefab.name == "s0_U");
-            bool threeSidedUDoorPrefabMissingPositiveX =
-                (row == 3 && block.shape == (byte)Shape.U && prefab != null && prefab.name == "s3_U") ||
-                (row == 5 && block.shape == (byte)Shape.U && prefab != null && prefab.name == "s5_U");
-            if (threeSidedDoorPrefab || threeSidedUDoorPrefabMissingPositiveX)
-            {
-                Vector3 localSideWithoutDoor = threeSidedUDoorPrefabMissingPositiveX
-                    ? Vector3.right
-                    : Vector3.left;
-                int sideWithoutDoor = WorldToLotSide(lot, rotation * localSideWithoutDoor);
-                sideMask = 0xF & ~(1 << sideWithoutDoor);
-                return true;
-            }
-            if (row == 2 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s2_L")
-            {
-                // This section has exits on local +X and +Z. Depending on the
-                // lot rotation these are the observed street/walkway and lawn sides.
-                sideMask = (1 << WorldToLotSide(lot, rotation * Vector3.right)) |
-                    (1 << WorldToLotSide(lot, rotation * Vector3.forward));
-                return true;
-            }
-            if (row == 4 && block.shape == (byte)Shape.L && prefab != null && prefab.name == "s4_L")
-            {
-                // The L section has exits on local +X and +Z.
-                sideMask = (1 << WorldToLotSide(lot, rotation * Vector3.right)) |
-                    (1 << WorldToLotSide(lot, rotation * Vector3.forward));
-                return true;
-            }
-            if (row == 4 && block.shape == (byte)Shape.I && prefab != null && prefab.name == "s4_I")
-            {
-                // The I section's entrance is on local +X.
-                sideMask = 1 << WorldToLotSide(lot, rotation * Vector3.right);
-                return true;
-            }
-            if (row == 3 && block.shape == (byte)Shape.I && prefab != null && prefab.name == "s3_I")
-            {
-                sideMask = 1 << WorldToLotSide(lot, rotation * Vector3.right);
-                return true;
-            }
-            if (row == 5 && block.shape == (byte)Shape.I && prefab != null && prefab.name == "s5_I")
-            {
-                sideMask = 1 << WorldToLotSide(lot, rotation * Vector3.right);
-                return true;
-            }
-            return false;
-        }
-
         private static void BuildDoorFrontPropExclusion(LotUnit lot, LotBuilding building)
         {
             doorPropExclusions.Remove(lot);
@@ -761,7 +795,7 @@ namespace KeepStyle
             if (family?.lod0Sets == null || lot.data.set == null || lot.data.set.Length == 0 ||
                 lot.data.set[0] >= family.lod0Sets.Length) return;
             Set style = family.lod0Sets[lot.data.set[0]];
-            if (style == null) return;
+            if (!IsBuiltInEntranceFixStyle(style)) return;
 
             List<List<BlockData>> components = GroundComponents(lot);
             HashSet<int> occupied = new HashSet<int>();
@@ -837,6 +871,14 @@ namespace KeepStyle
         {
             return style != null && string.Equals(style.name, "SetA", StringComparison.OrdinalIgnoreCase) &&
                 string.IsNullOrEmpty(style.contentID);
+        }
+
+        private static bool IsBuiltInEntranceFixStyle(Set style)
+        {
+            if (style == null || !string.IsNullOrEmpty(style.contentID)) return false;
+            return string.Equals(style.name, "SetA", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(style.name, "SetB", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(style.name, "SetC", StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsSetACustomDoorTarget(GameObject prefab)
@@ -1071,13 +1113,16 @@ namespace KeepStyle
             foreach (BlockData block in component)
             {
                 int key = Key(block.x, block.z);
+                BlockData effectiveBlock = block;
+                if (plan.shapeOverrides.TryGetValue(key, out byte shaped)) effectiveBlock.shape = shaped;
+                if (plan.rotationOverrides.TryGetValue(key, out byte rotated)) effectiveBlock.rotationY = rotated;
                 int row = plan.rowOverrides.TryGetValue(Key(block.x, block.z), out byte planned)
                     ? planned : building.GetSubSet(lot, 0, block);
-                GameObject prefab = style.GetSubSetOrNull(row, block.shape);
+                GameObject prefab = style.GetSubSetOrNull(row, effectiveBlock.shape);
                 foreach (BoundaryEdge edge in boundary)
-                    if (SameCell(edge.block, block) &&
-                        HasDoorFacingSide(lot, style, block, prefab, row, edge.side, plan) &&
-                        IsAllowedSide(lot, block, edge.side, out _)) return true;
+                    if (SameCell(edge.block, effectiveBlock) &&
+                        HasDoorFacingSide(lot, style, effectiveBlock, prefab, row, edge.side, plan) &&
+                        IsAllowedSide(lot, effectiveBlock, edge.side, out _)) return true;
             }
             return false;
         }
@@ -1089,42 +1134,61 @@ namespace KeepStyle
             return row == 0 || row == 1;
         }
 
-        private static int ChooseBestSectionRow(LotUnit lot, Set style, BlockData block, int current,
-            List<BoundaryEdge> boundary, ConstructionPlan plan)
+        private static void ChooseBestSection(LotUnit lot, Set style, BlockData block, int current,
+            List<BoundaryEdge> boundary, ConstructionPlan plan, out int chosenRow, out byte chosenShape,
+            out byte chosenRotation)
         {
             GameObject currentPrefab = style.GetSubSetOrNull(current, block.shape);
             int currentForbidden = CountForbiddenExits(lot, style, block, currentPrefab, current, boundary, plan, out int currentExits);
-            if (currentForbidden == 0) return current;
+            int currentAllowed = CountAllowedExits(lot, style, block, currentPrefab, current, boundary, plan);
 
             int bestForbidden = int.MaxValue;
-            int bestExitCount = int.MaxValue;
-            int bestKeepsEntrance = int.MaxValue;
-            List<int> bestRows = new List<int>();
+            int bestAllowed = int.MinValue;
+            chosenRow = current;
+            chosenShape = block.shape;
+            chosenRotation = block.rotationY;
             for (int row = 0; row <= 5; row++)
             {
                 GameObject prefab = style.GetSubSetOrNull(row, block.shape);
                 if (prefab == null) continue;
-                int forbidden = CountForbiddenExits(lot, style, block, prefab, row, boundary, plan, out int exits);
-                int keepsEntrance = currentExits > 0 && exits == 0 ? 1 : 0;
-                if (forbidden < bestForbidden ||
-                    (forbidden == bestForbidden && keepsEntrance < bestKeepsEntrance) ||
-                    (forbidden == bestForbidden && keepsEntrance == bestKeepsEntrance && exits < bestExitCount))
+                for (byte rotation = 0; rotation < 4; rotation++)
                 {
-                    bestForbidden = forbidden;
-                    bestKeepsEntrance = keepsEntrance;
-                    bestExitCount = exits;
-                    bestRows.Clear();
-                    bestRows.Add(row);
+                    BlockData candidate = block;
+                    candidate.rotationY = rotation;
+                    if (ResolveSectionDoorInfo(lot, style, candidate, row, prefab, null).sideMask == 0)
+                        continue;
+                    int forbidden = CountForbiddenExits(lot, style, candidate, prefab, row, boundary, plan, out _);
+                    int allowed = CountAllowedExits(lot, style, candidate, prefab, row, boundary, plan);
+                    if (forbidden < bestForbidden || (forbidden == bestForbidden && allowed > bestAllowed))
+                    {
+                        bestForbidden = forbidden;
+                        bestAllowed = allowed;
+                        chosenRow = row;
+                        chosenRotation = rotation;
+                    }
                 }
-                else if (forbidden == bestForbidden && keepsEntrance == bestKeepsEntrance && exits == bestExitCount)
-                    bestRows.Add(row);
             }
 
-            if (bestRows.Count == 0 || bestForbidden >= currentForbidden) return current;
-            bestRows.Sort();
-            int seed = unchecked(block.x * 73856093 ^ block.z * 19349663 ^ current * 83492791);
-            int selected = bestRows[(seed & int.MaxValue) % bestRows.Count];
-            return selected;
+            if (bestForbidden == int.MaxValue ||
+                (bestForbidden > currentForbidden) ||
+                (bestForbidden == currentForbidden && bestAllowed < currentAllowed) ||
+                (bestForbidden == currentForbidden && bestAllowed == currentAllowed &&
+                    chosenRow == current && chosenRotation == block.rotationY))
+            {
+                chosenRow = current;
+                chosenShape = block.shape;
+                chosenRotation = block.rotationY;
+            }
+        }
+
+        private static int CountAllowedExits(LotUnit lot, Set style, BlockData block, GameObject prefab,
+            int row, List<BoundaryEdge> boundary, ConstructionPlan plan)
+        {
+            int allowed = 0;
+            foreach (BoundaryEdge edge in boundary)
+                if (SameCell(edge.block, block) && HasDoorFacingSide(lot, style, block, prefab, row, edge.side, plan) &&
+                    IsAllowedSide(lot, block, edge.side, out _)) allowed++;
+            return allowed;
         }
 
         private static int CountForbiddenExits(LotUnit lot, Set style, BlockData block, GameObject prefab,
@@ -1138,12 +1202,16 @@ namespace KeepStyle
                     !HasDoorFacingSide(lot, style, block, prefab, row, edge.side, plan)) continue;
                 exitCount++;
                 if (!IsAllowedSide(lot, block, edge.side, out string surface))
-                    forbidden += surface == "park" ? 16 : 1;
+                {
+                    if (surface == "park" || surface.StartsWith("Tree(", StringComparison.Ordinal)) forbidden += 16;
+                    else if (surface.StartsWith("lot edge", StringComparison.Ordinal)) forbidden += 4;
+                    else forbidden++;
+                }
             }
             return forbidden;
         }
 
-        private static string CandidateRowSummary(LotUnit lot, Set style, BlockData block,
+        private static string CandidateOrientationSummary(LotUnit lot, Set style, BlockData block,
             List<BoundaryEdge> boundary, ConstructionPlan plan)
         {
             StringBuilder result = new StringBuilder();
@@ -1151,11 +1219,17 @@ namespace KeepStyle
             {
                 GameObject prefab = style.GetSubSetOrNull(row, block.shape);
                 if (prefab == null) continue;
-                if (result.Length > 0) result.Append(';');
-                int cost = CountForbiddenExits(lot, style, block, prefab, row, boundary, plan, out _);
-                result.Append(row.ToString("D2")).Append(':').Append(prefab.name).Append(':')
-                    .Append(DoorMaskLabel(ResolveSectionDoorInfo(lot, style, block, row, prefab, plan).sideMask))
-                    .Append('@').Append(cost);
+                for (byte rotation = 0; rotation < 4; rotation++)
+                {
+                    BlockData candidate = block;
+                    candidate.rotationY = rotation;
+                    int mask = ResolveSectionDoorInfo(lot, style, candidate, row, prefab, null).sideMask;
+                    if (mask == 0) continue;
+                    if (result.Length > 0) result.Append(';');
+                    int cost = CountForbiddenExits(lot, style, candidate, prefab, row, boundary, plan, out _);
+                    result.Append(row.ToString("D2")).Append('/').Append(DataConverter.ByteToRotation(rotation).ToString("0"))
+                        .Append(':').Append(prefab.name).Append(':').Append(DoorMaskLabel(mask)).Append('@').Append(cost);
+                }
             }
             return result.ToString();
         }
@@ -1176,9 +1250,7 @@ namespace KeepStyle
         {
             if (lot.isHouse)
             {
-                LotTile tile = lot.GetTileAt(block.x, block.z);
-                int row = block.shape == 1 ? (block.rotationY == 3 ? 5 : 4)
-                    : Utils.ToV2Int(tile.position).GetDeterministicR(4, 6);
+                int row = HouseEntranceSection(block.shape, block.rotationY, lot.GetTileAt(block.x, block.z).position);
                 return style.GetSubSetOrNull(row, block.shape) != null ? row : -1;
             }
             if (lot.rci == RCI.S)
@@ -1206,16 +1278,6 @@ namespace KeepStyle
         {
             SGBlockExtras extras = prefab != null ? prefab.GetComponent<SGBlockExtras>() : null;
             return extras?.doors != null && extras.doors.Length > 0;
-        }
-
-        private static bool HasNamedEntranceFeature(GameObject prefab)
-        {
-            if (prefab == null) return false;
-            foreach (Transform child in prefab.GetComponentsInChildren<Transform>(true))
-                if (IsEntranceFeatureName(child.name)) return true;
-            foreach (MeshFilter filter in prefab.GetComponentsInChildren<MeshFilter>(true))
-                if (filter.sharedMesh != null && IsEntranceFeatureName(filter.sharedMesh.name)) return true;
-            return false;
         }
 
         private static bool TryGetNamedEntranceSide(LotUnit lot, BlockData block, GameObject prefab,
@@ -1479,16 +1541,8 @@ namespace KeepStyle
             return face == 0 ? "+X" : face == 1 ? "+Z" : face == 2 ? "-X" : "-Z";
         }
 
-        private static string Surface(LotUnit lot, BlockData block, int side)
-        {
-            LotTile adjacent = Adjacent(lot, block, side);
-            if (adjacent.exists) return ((TileType)adjacent.type) + "(" + adjacent.type + ")";
-            return "lot-edge road=" + RoadAtLotEdge(lot.GetTileAt(block.x, block.z).position, SideOutward(lot.data, side));
-        }
-
         private static int Key(int x, int z) => ((x + 128) << 8) | (z + 128);
         private static bool SameCell(BlockData a, BlockData b) => a.x == b.x && a.z == b.z;
-        private static string Cell(BlockData block) => "(" + block.x + "," + block.z + ")";
         private static string SideName(int side) => side == 0 ? "z-" : side == 1 ? "z+" : side == 2 ? "x-" : "x+";
     }
 }
