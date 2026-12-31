@@ -118,8 +118,7 @@ namespace KeepStyle
             try
             {
                 string folder = KeepStyleMod.Instance?.DoorLogFolder;
-                if (string.IsNullOrEmpty(folder)) return;
-                Directory.CreateDirectory(folder);
+                if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return;
                 File.WriteAllText(Path.Combine(folder, "KeepStyle.log"), string.Empty);
             }
             catch (Exception) { }
@@ -136,8 +135,7 @@ namespace KeepStyle
             try
             {
                 string folder = KeepStyleMod.Instance?.DoorLogFolder;
-                if (string.IsNullOrEmpty(folder)) return;
-                Directory.CreateDirectory(folder);
+                if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return;
                 if (string.IsNullOrEmpty(message))
                 {
                     File.AppendAllText(Path.Combine(folder, "KeepStyle.log"), Environment.NewLine);

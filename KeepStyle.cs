@@ -126,6 +126,7 @@ namespace KeepStyle
             public string tooltipChoice;
             public BuildingSets tooltipFamily;
             public List<StyleOption> tooltipStyles;
+            public List<StyleOption> allOptions;
             public readonly List<string> ids = new List<string>();
             public readonly List<string> labels = new List<string>();
             public readonly List<string> groups = new List<string>();
@@ -137,8 +138,13 @@ namespace KeepStyle
             public string label;
             public string group;
             public bool entireGroup;
+            public bool isDefault;
             public int index = -1;
             public BuildingSets family;
+            public EstateType estate;
+            public bool hasEstate;
+            public List<EstateType> previewEstates;
+            public readonly List<StyleOption> variants = new List<StyleOption>();
         }
 
         [Serializable]
@@ -154,7 +160,19 @@ namespace KeepStyle
 
         private static string NormalizeStyleGroup(string group)
         {
-            return group;
+            if (string.IsNullOrWhiteSpace(group)) return group;
+            string normalized = group.Trim();
+            int slash = normalized.IndexOf('/');
+            if (slash >= 0) normalized = normalized.Substring(0, slash).TrimEnd();
+            while (true)
+            {
+                int suffixStart = normalized.IndexOf('(');
+                if (suffixStart < 0) break;
+                int suffixEnd = normalized.IndexOf(')', suffixStart + 1);
+                if (suffixEnd < 0) break;
+                normalized = (normalized.Substring(0, suffixStart) + normalized.Substring(suffixEnd + 1)).Trim();
+            }
+            return normalized;
         }
 
         private static string EncodeChoice(string id, string group, bool entireGroup)
@@ -193,7 +211,12 @@ namespace KeepStyle
             public Action<int, int, bool> colorsChanged;
             public Action randomGroup;
             public bool showRandom;
+            public EstateType previewEstate;
+            public EstateType selectionEstate;
+            public List<EstateType> previewEstates;
             public Button randomButton;
+            public readonly Dictionary<EstateType, Button> estateButtons = new Dictionary<EstateType, Button>();
+            public readonly List<ToolTipTrigger> tooltipTriggers = new List<ToolTipTrigger>();
             public RectTransform primaryHandle;
             public RectTransform secondaryHandle;
             public RectTransform primaryTrack;
@@ -212,10 +235,33 @@ namespace KeepStyle
         private sealed class StyleTooltipPreview
         {
             public RectTransform panel;
+            public RectTransform content;
             public string key;
             public bool nativeTextEnabled;
             public bool nativeBackgroundEnabled;
             public bool nativeStateCaptured;
+        }
+
+        private sealed class StyleTooltipCard
+        {
+            public StyleOption option;
+            public List<List<StyleOption>> modelGroups;
+            public float width;
+            public float x;
+            public float y;
+        }
+
+        private sealed class StyleTooltipLayout
+        {
+            public float panelWidth;
+            public float panelHeight;
+            public float titleHeight;
+            public float topOffset;
+            public float previewSize;
+            public float tileHeight;
+            public float contentHeight;
+            public List<List<StyleTooltipCard>> rows;
+            public List<float> rowWidths;
         }
 
         private sealed class TooltipPaletteState
@@ -281,18 +327,21 @@ namespace KeepStyle
         private static ServiceType contextService;
         private static int contextIndustryFlags;
         private static readonly Dictionary<string, StyleOption> styleDisplayCache = new Dictionary<string, StyleOption>();
+        private static readonly Dictionary<string, List<StyleOption>> styleVariantOptionsCache = new Dictionary<string, List<StyleOption>>(StringComparer.Ordinal);
+        private static readonly HashSet<string> loggedIncomeModelComparisons = new HashSet<string>(StringComparer.Ordinal);
         private Vector2 stylePickerPosition;
         private bool hasStylePickerPosition;
         private StyleGroupSettings persistentData = new StyleGroupSettings();
         private const string GlobalSettingsFileName = "KeepStyle.json";
         private const string CityDataFileName = "lot-state.json";
-        private const string PreviewCacheVersion = "preview-v20";
+        private const string PreviewCacheVersion = "preview-v21";
         private static readonly FieldInfo PreviewScratchLotField = AccessTools.Field(typeof(SGModBuildingCategory), "scratchLot");
         private static readonly FieldInfo PreviewStageObjectField = AccessTools.Field(typeof(UIPreviewGenerator), "stageObject");
 
         public override void OnLoad()
         {
             Instance = this;
+            BeginIncomeModelDiagnosticSession();
             LotDoorAccessPatch.BeginLogSession();
             LotDoorAccessPatch.WriteLog("session-start module=" + typeof(KeepStyleMod).Assembly.ManifestModule.ModuleVersionId +
                 " diagnostics=" + LotDoorAccessPatch.LoggingEnabledForDiagnostics);
@@ -303,6 +352,17 @@ namespace KeepStyle
             Harmony.PatchAll(typeof(KeepStyleMod).Assembly);
             SGModAPI.LotBuilt += OnLotBuilt;
             SGModAPI.LotRemoved += OnLotRemoved;
+        }
+
+        private void BeginIncomeModelDiagnosticSession()
+        {
+            loggedIncomeModelComparisons.Clear();
+            try
+            {
+                Directory.CreateDirectory(SettingsFolder);
+                File.WriteAllText(Path.Combine(SettingsFolder, "KeepStyle.log"), string.Empty);
+            }
+            catch (Exception) { }
         }
 
         private void CleanupOldPreviewCache()
@@ -1063,6 +1123,13 @@ namespace KeepStyle
             {
                 ui.family = family;
                 if (!TryGetStyleOptions(lot, ui.ids, ui.labels, ui.groups)) return;
+                List<StyleOption> currentOptions = new List<StyleOption>();
+                for (int i = 0; i < ui.ids.Count; i++)
+                    currentOptions.Add(new StyleOption
+                    {
+                        id = ui.ids[i], label = ui.labels[i], group = ui.groups[i], index = i, family = family
+                    });
+                ui.allOptions = BuildStyleOptionsWithVariants(lot, currentOptions, GetStylePreviewEstates(lot));
             }
 
             string selectedStyleId = GetConstructionStyle(designer.selectedRCI);
@@ -1085,12 +1152,15 @@ namespace KeepStyle
             List<StyleOption> tooltipStyles = new List<StyleOption>();
             if (selectedChoice != null && selectedChoice.entireGroup)
             {
-                for (int i = 0; i < ui.ids.Count; i++)
-                    if (string.Equals(ui.groups[i], selectedChoice.group, StringComparison.Ordinal))
-                        tooltipStyles.Add(new StyleOption { id = ui.ids[i], label = ui.labels[i], group = ui.groups[i], family = family, index = i });
+                if (ui.allOptions != null)
+                    tooltipStyles.AddRange(ui.allOptions.FindAll(option =>
+                        string.Equals(option.group, selectedChoice.group, StringComparison.Ordinal)));
             }
             else if (selectedStyle >= 0)
-                tooltipStyles.Add(new StyleOption { id = ui.ids[selectedStyle], label = ui.labels[selectedStyle], group = ui.groups[selectedStyle], family = family, index = selectedStyle });
+            {
+                StyleOption option = ui.allOptions?.Find(candidate => candidate.id == ui.ids[selectedStyle]);
+                if (option != null) tooltipStyles.Add(option);
+            }
             else if (selectedChoice != null)
             {
                 StyleOption saved = FindStyleDisplay(selectedChoice.id);
@@ -1341,19 +1411,13 @@ namespace KeepStyle
             if (!constructionUIs.TryGetValue(designer, out ConstructionUi ui)) return;
             List<StyleOption> options = new List<StyleOption>
             {
-                new StyleOption { label = "Default", group = "Default" }
+                new StyleOption { label = "Default", group = "Default", isDefault = true }
             };
-            for (int i = 0; i < ui.ids.Count; i++)
-            {
-                options.Add(new StyleOption
-                {
-                    id = ui.ids[i],
-                    label = ui.labels[i],
-                    group = ui.groups[i],
-                    index = i,
-                    family = ui.family
-                });
-            }
+            if (ui.allOptions != null) options.AddRange(ui.allOptions);
+
+            LotUnit sourceLot = GetConstructionStyleSource(designer, null);
+            List<EstateType> previewEstates = GetStylePreviewEstates(sourceLot);
+            EstateType selectedEstate = sourceLot == null ? EstateUtils.GetDefaultEstate(designer.selectedRCI) : sourceLot.estate;
 
             int livePalette = designer.colorDropdown == null ? 0 : designer.colorDropdown.value;
             int selectedPalette = designer.colorDropdown == null ? GetConstructionPalette(designer, livePalette) : livePalette;
@@ -1365,7 +1429,7 @@ namespace KeepStyle
             {
                 SetConstructionPalette(designer, selectedPalette);
                 SyncConstructionPalette(designer, selectedPalette);
-                SetConstructionStyle(designer.selectedRCI, option.id == null && !option.entireGroup ? null : EncodeChoice(option.id, option.group, option.entireGroup));
+                SetConstructionStyle(designer.selectedRCI, option.isDefault ? null : EncodeChoice(option.id, option.group, option.entireGroup));
                 RefreshConstructionUI(designer, null);
             }, DecodeChoice(GetConstructionStyle(designer.selectedRCI)), selectedPalette, palette =>
             {
@@ -1373,13 +1437,16 @@ namespace KeepStyle
                 SetConstructionPalette(designer, palette);
                 SyncConstructionPalette(designer, palette);
             }, primaryColor: selectedColors.primary, secondaryColor: selectedColors.secondary,
-                colorsChanged: (primary, secondary, apply) => SetConstructionColors(designer, primary, secondary));
+                colorsChanged: (primary, secondary, apply) => SetConstructionColors(designer, primary, secondary),
+                previewEstates: previewEstates, selectedEstate: selectedEstate);
         }
 
         private void OpenCensusStylePicker(Census census)
         {
             LotUnit lot = GetCurrentLot(census);
             if (lot == null || !TryGetStyleOptions(lot, out List<StyleOption> options)) return;
+            List<EstateType> previewEstates = GetStylePreviewEstates(lot);
+            options = BuildStyleOptionsWithVariants(lot, options, previewEstates);
 
             Dictionary<string, string> idsByDisplayKey = new Dictionary<string, string>();
             Dictionary<string, int> indexesByDisplayKey = new Dictionary<string, int>();
@@ -1471,7 +1538,7 @@ namespace KeepStyle
                     World._.StartCoroutine(census.RebuildBuildingMesh(lot));
                     SaveKeepStyleJson();
                     RefreshCensusUI(census);
-                });
+                }, previewEstates: previewEstates, selectedEstate: lot.estate);
         }
 
         private static string StyleDisplayKey(string group, string styleName)
@@ -1481,7 +1548,8 @@ namespace KeepStyle
 
         private void OpenStylePicker(string title, List<StyleOption> options, Action<StyleOption> select, StyleChoice selectedChoice = null,
             int paletteIndex = 0, Action<int> paletteChanged = null, int primaryColor = -1, int secondaryColor = -1,
-            Action<int, int, bool> colorsChanged = null, bool showRandom = false, Action randomGroup = null)
+            Action<int, int, bool> colorsChanged = null, bool showRandom = false, Action randomGroup = null,
+            List<EstateType> previewEstates = null, EstateType? selectedEstate = null)
         {
             CloseStylePicker();
 
@@ -1496,7 +1564,10 @@ namespace KeepStyle
                 secondaryColor = secondaryColor,
                 colorsChanged = colorsChanged,
                 showRandom = showRandom,
-                randomGroup = randomGroup
+                randomGroup = randomGroup,
+                previewEstates = previewEstates ?? new List<EstateType>(),
+                previewEstate = selectedEstate ?? (previewEstates != null && previewEstates.Count > 0 ? previewEstates[0] : default),
+                selectionEstate = selectedEstate ?? default
             };
             RectTransform screen = SGModUIResources._.parent;
             float windowWidth = screen == null || screen.rect.width < 1200 ? 1800 : Mathf.Min(1800, screen.rect.width - 96);
@@ -1506,6 +1577,7 @@ namespace KeepStyle
             window = SGModUIResources._.CreateWindow(title, windowWidth, windowHeight, out content, () =>
             {
                 if (window != null) CaptureStylePickerPosition(window);
+                UnregisterStylePickerTooltips(picker);
                 if (ReferenceEquals(stylePicker, picker)) stylePicker = null;
             });
             picker.window = window.gameObject;
@@ -1516,7 +1588,7 @@ namespace KeepStyle
             bool addedGroupDefaults = false;
             foreach (StyleOption option in options)
             {
-                if (option.id == null && !option.entireGroup) continue;
+                if (option.isDefault) continue;
                 if (picker.collapsed.ContainsKey(option.group)) continue;
                 if (!collapsedStyleGroups.TryGetValue(option.group, out bool collapsed))
                 {
@@ -1540,13 +1612,13 @@ namespace KeepStyle
                 }
             }
             if (addedGroupDefaults) SaveKeepStyleJson();
-            bool hasDefault = options.Exists(option => option.id == null && !option.entireGroup);
+            bool hasDefault = options.Exists(option => option.isDefault);
             float toolbarOffset = 0;
             if (hasDefault)
             {
                 SGModUIResources._.CreateButton(content, "Default", 0, 0, 260, 64, () =>
                 {
-                    picker.select?.Invoke(new StyleOption { label = "Default", group = "Default" });
+                    picker.select?.Invoke(new StyleOption { label = "Default", group = "Default", isDefault = true });
                     CloseStylePicker();
                 });
                 toolbarOffset = 280;
@@ -1561,9 +1633,110 @@ namespace KeepStyle
                 picker.randomButton.name = "Keep Style Random Group Style";
                 picker.randomButton.interactable = selectedChoice != null && selectedChoice.entireGroup;
             }
+            CreateStylePreviewVariantSelector(picker, content, toolbarOffset + (showRandom ? 880 : 640));
             CreateStylePickerPalette(picker, content);
             picker.scroll = SGModUIResources._.CreateScrollList(content, 0, 246, windowWidth - 96, windowHeight - 414, out picker.rows);
             RebuildStylePicker(picker);
+        }
+
+        private void CreateStylePreviewVariantSelector(StylePicker picker, RectTransform content, float x)
+        {
+            if (picker?.previewEstates == null || picker.previewEstates.Count < 2 || content == null) return;
+            int count = picker.previewEstates.Count;
+            float width = count == 3 ? 68 : 132;
+            float gap = 8;
+            for (int i = 0; i < count; i++)
+            {
+                int index = i;
+                EstateType estate = picker.previewEstates[i];
+                string label = StyleVariantLabel(estate, picker.previewEstates);
+                Button button = SGModUIResources._.CreateButton(content, count == 3 ? string.Empty :
+                    (i == 0 ? "Simple" : "Advanced"), x + i * (width + gap), 0, width, 64, () =>
+                {
+                    picker.previewEstate = estate;
+                    UpdateStylePreviewVariantSelector(picker);
+                    RebuildStylePicker(picker);
+                });
+                button.name = "Keep Style Preview Variant " + label;
+                picker.estateButtons[estate] = button;
+                if (count == 3)
+                {
+                    Sprite iconSprite = GetIncomeClassIcon(index);
+                    if (iconSprite != null) CreateIncomeClassIcon(button.transform, iconSprite);
+                    TMP_Text text = button.GetComponentInChildren<TMP_Text>(true);
+                    if (text != null) text.text = string.Empty;
+                }
+            }
+            UpdateStylePreviewVariantSelector(picker);
+        }
+
+        private static void UpdateStylePreviewVariantSelector(StylePicker picker)
+        {
+            if (picker?.estateButtons == null) return;
+            foreach (KeyValuePair<EstateType, Button> pair in picker.estateButtons)
+            {
+                Button button = pair.Value;
+                if (button == null) continue;
+                bool active = picker.previewEstate == pair.Key;
+                Outline outline = button.GetComponent<Outline>();
+                if (active && outline == null) outline = button.gameObject.AddComponent<Outline>();
+                if (outline == null) continue;
+                outline.enabled = active;
+                outline.effectColor = new Color(1f, .72f, .28f, 1f);
+                outline.effectDistance = new Vector2(3f, 3f);
+                outline.useGraphicAlpha = false;
+            }
+        }
+
+        private static Sprite GetIncomeClassIcon(int index)
+        {
+            LotDesigner designer = LotTool._ == null ? null : LotTool._.lotDesigner;
+            Button source = designer == null ? null : index == 0 ? designer.M : index == 1 ? designer.MM : designer.MMM;
+            if (source == null) return null;
+            foreach (Image image in source.GetComponentsInChildren<Image>(true))
+            {
+                if (image == null || image.transform == source.transform || image.sprite == null) continue;
+                if (designer != null && (image.sprite == designer.sprite_ON || image.sprite == designer.sprite_OFF)) continue;
+                return image.sprite;
+            }
+            Sprite rootSprite = source.image == null ? null : source.image.sprite;
+            if (rootSprite == null || designer != null && (rootSprite == designer.sprite_ON || rootSprite == designer.sprite_OFF)) return null;
+            return rootSprite;
+        }
+
+        private static void CreateIncomeClassIcon(Transform parent, Sprite sprite)
+        {
+            GameObject iconObject = new GameObject("Income class icon", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+            iconObject.transform.SetParent(parent, false);
+            RectTransform rect = iconObject.GetComponent<RectTransform>();
+            rect.anchorMin = new Vector2(.5f, .5f);
+            rect.anchorMax = new Vector2(.5f, .5f);
+            rect.pivot = new Vector2(.5f, .5f);
+            rect.anchoredPosition = Vector2.zero;
+            rect.sizeDelta = new Vector2(48f, 48f);
+            Image icon = iconObject.GetComponent<Image>();
+            icon.sprite = sprite;
+            icon.preserveAspect = true;
+            icon.raycastTarget = false;
+            icon.color = Color.white;
+        }
+
+        private void RegisterStylePickerTooltip(ToolTipTrigger trigger, StylePicker picker,
+            Func<List<StyleOption>> options, Func<bool> groupSelection, string label)
+        {
+            if (trigger == null || picker == null) return;
+            trigger.tooltipID = -2;
+            trigger.targetRect = trigger.transform as RectTransform;
+            trigger.detail = () => label;
+            picker.tooltipTriggers.Add(trigger);
+            styleTooltipOptions[trigger] = options;
+            styleTooltipGroupSelection[trigger] = groupSelection;
+            styleTooltipPalettes[trigger] = () => new TooltipPaletteState
+            {
+                paletteIndex = picker.paletteIndex,
+                primaryColor = picker.primaryColor,
+                secondaryColor = picker.secondaryColor
+            };
         }
 
         private void CaptureStylePickerPosition(RectTransform window)
@@ -2007,7 +2180,7 @@ namespace KeepStyle
             if (picker == null) return;
             foreach (StyleOption option in picker.options)
             {
-                if (option.id == null && !option.entireGroup) continue;
+                if (option.isDefault) continue;
                 picker.collapsed[option.group] = collapsed;
                 collapsedStyleGroups[option.group] = collapsed;
             }
@@ -2024,7 +2197,7 @@ namespace KeepStyle
             List<string> groupOrder = new List<string>();
             foreach (StyleOption option in picker.options)
             {
-                if (option.id == null && !option.entireGroup) continue;
+                if (option.isDefault) continue;
                 if (!groupOrder.Contains(option.group)) groupOrder.Add(option.group);
             }
 
@@ -2043,8 +2216,16 @@ namespace KeepStyle
                     RebuildStylePicker(picker);
                 };
                 CreateGroupHeader(groupRow);
+                RegisterStylePickerTooltip(groupRow.gameObject.AddComponent<ToolTipTrigger>(), picker,
+                    () => picker.options.FindAll(option => option.group == group && !option.isDefault), () => true,
+                    group);
                 CreateDisclosureButton(groupRow, collapsed, toggleGroup);
-                TextMeshProUGUI groupLabel = SGModUIResources._.CreateLabel(groupRow, group, 0, 0, 0, 64, 36);
+                Button disclosure = groupRow.GetComponentInChildren<Button>(true);
+                RegisterStylePickerTooltip(disclosure.gameObject.AddComponent<ToolTipTrigger>(), picker,
+                    () => picker.options.FindAll(option => option.group == group && !option.isDefault), () => true,
+                    group);
+                string groupCaption = group + GroupAvailabilitySuffix(picker.options, group, picker.previewEstates);
+                TextMeshProUGUI groupLabel = SGModUIResources._.CreateLabel(groupRow, groupCaption, 0, 0, 0, 64, 36);
                 groupLabel.fontStyle = FontStyles.Bold;
                 groupLabel.color = Color.white;
                 groupLabel.raycastTarget = true;
@@ -2057,29 +2238,34 @@ namespace KeepStyle
                 labelButton.transition = Selectable.Transition.None;
                 labelButton.navigation = new Navigation { mode = Navigation.Mode.None };
                 labelButton.onClick.AddListener(toggleGroup);
+                RegisterStylePickerTooltip(groupLabel.gameObject.AddComponent<ToolTipTrigger>(), picker,
+                    () => picker.options.FindAll(option => option.group == group && !option.isDefault), () => true,
+                    group);
 
-                if (picker.options.Exists(option => option.group == group && option.id != null))
+
+                Button allGroup = SGModUIResources._.CreateButton(groupRow, "All the Group", 0, 4, 260, 56, () =>
                 {
-                    Button allGroup = SGModUIResources._.CreateButton(groupRow, "All the Group", 0, 4, 260, 56, () =>
-                    {
-                        picker.select?.Invoke(new StyleOption { group = group, entireGroup = true });
-                        CloseStylePicker();
-                    });
-                    LayoutElement allLayout = allGroup.gameObject.AddComponent<LayoutElement>();
-                    allLayout.minWidth = 260;
-                    allLayout.preferredWidth = 260;
-                    allLayout.minHeight = 56;
-                    allLayout.preferredHeight = 56;
-                    allGroup.transition = Selectable.Transition.None;
-                    if (allGroup.targetGraphic != null)
-                    {
-                        allGroup.targetGraphic.color = new Color(1f, 1f, 1f, 0f);
-                    }
+                    picker.select?.Invoke(new StyleOption { group = group, entireGroup = true });
+                    CloseStylePicker();
+                });
+                RegisterStylePickerTooltip(allGroup.gameObject.AddComponent<ToolTipTrigger>(), picker,
+                    () => picker.options.FindAll(option => option.group == group && !option.isDefault), () => true,
+                    group);
+                LayoutElement allLayout = allGroup.gameObject.AddComponent<LayoutElement>();
+                allLayout.minWidth = 260;
+                allLayout.preferredWidth = 260;
+                allLayout.minHeight = 56;
+                allLayout.preferredHeight = 56;
+                allGroup.transition = Selectable.Transition.None;
+                if (allGroup.targetGraphic != null)
+                {
+                    allGroup.targetGraphic.color = new Color(1f, 1f, 1f, 0f);
                 }
                 if (selectedGroup) selectedGroupRow = groupRow;
 
+
                 if (collapsed) continue;
-                List<StyleOption> groupStyles = picker.options.FindAll(option => option.group == group);
+                List<StyleOption> groupStyles = picker.options.FindAll(option => option.group == group && !option.isDefault);
                 const float tileSize = 320f;
                 const float previewSize = 256f;
                 const float tileGap = 12f;
@@ -2091,13 +2277,21 @@ namespace KeepStyle
                     for (int item = start; item < end; item++)
                     {
                         StyleOption selected = groupStyles[item];
+                        StyleOption selectedVariant = GetStyleVariant(selected, picker.selectionEstate);
+                        StyleOption previewVariant = GetStyleVariant(selected, picker.previewEstate);
                         float x = 8f + (item - start) * (tileSize + tileGap);
                         Button styleButton = SGModUIResources._.CreateButton(iconRow, "", x, 4, tileSize, tileSize, () =>
                         {
                             picker.select?.Invoke(selected);
                             CloseStylePicker();
                         }, 18f);
+                        styleButton.interactable = selectedVariant != null;
                         styleButton.name = "Keep Style Preview " + selected.label;
+                        if (GroupIdenticalIncomeModels(selected).Count > 1)
+                        {
+                            RegisterStylePickerTooltip(styleButton.gameObject.AddComponent<ToolTipTrigger>(), picker,
+                                () => new List<StyleOption> { selected }, () => false, selected.label);
+                        }
                         Image buttonGraphic = styleButton.GetComponent<Image>();
                         if (buttonGraphic != null)
                         {
@@ -2109,11 +2303,12 @@ namespace KeepStyle
                         bool isSelected = IsSelectedStyle(picker.selectedChoice, selected);
                         if (isSelected && !string.IsNullOrEmpty(selected.id)) selectedStyleRow = iconRow;
 
-                        if (!string.IsNullOrEmpty(selected.id))
+                        if (previewVariant != null)
                         {
                             float previewX = x + (tileSize - previewSize) * .5f;
                             Image maskImage = SGModUIResources._.CreateImage(iconRow, GetRoundedPreviewMask(), previewX, 8f, previewSize, previewSize);
                             maskImage.name = "Keep Style Rounded Preview Mask " + selected.label;
+                            maskImage.raycastTarget = false;
                             Mask mask = maskImage.gameObject.AddComponent<Mask>();
                             mask.showMaskGraphic = false;
                             GameObject previewObject = new GameObject("Keep Style Preview Image " + selected.label, typeof(RectTransform), typeof(Image));
@@ -2125,7 +2320,7 @@ namespace KeepStyle
                             previewRect.offsetMax = Vector2.zero;
                             Image preview = previewObject.GetComponent<Image>();
                             preview.raycastTarget = false;
-                            RequestStylePreview(selected, sprite =>
+                            RequestStylePreview(previewVariant, sprite =>
                             {
                                 if (preview == null || sprite == null) return;
                                 preview.sprite = sprite;
@@ -2134,13 +2329,21 @@ namespace KeepStyle
                             });
                             if (isSelected) AddPickerOutline(iconRow, previewX - 8f, 0f, previewSize + 16f, previewSize + 16f);
                         }
-                        else if (isSelected) AddPickerOutline(iconRow, x + 8f, 8f, tileSize - 16f, tileSize - 16f);
+                        else
+                        {
+                            float previewX = x + (tileSize - previewSize) * .5f;
+                            Image emptyPreview = SGModUIResources._.CreateImage(iconRow, GetSolidTooltipSprite(), previewX, 8f, previewSize, previewSize);
+                            emptyPreview.name = "Keep Style Unavailable Income Preview " + selected.label;
+                            emptyPreview.color = new Color(.025f, .045f, .052f, 1f);
+                            emptyPreview.raycastTarget = false;
+                            if (isSelected) AddPickerOutline(iconRow, previewX - 8f, 0f, previewSize + 16f, previewSize + 16f);
+                        }
 
                         GameObject captionObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, iconRow, false);
                         captionObject.name = "Keep Style Preview Caption " + selected.label;
                         TMP_Text caption = captionObject.GetComponent<TMP_Text>();
                         caption.enabled = true;
-                        caption.text = selected.id == null ? "Default" : StyleItemLabel(selected.label);
+                        caption.text = StyleItemLabel(selected.label) + StyleAvailabilitySuffix(selected, picker.previewEstates);
                         caption.color = ColorManager._.lightWhiteSG;
                         caption.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
                         caption.fontSize = 20;
@@ -2177,9 +2380,9 @@ namespace KeepStyle
 
         private static bool IsSelectedStyle(StyleChoice choice, StyleOption option)
         {
-            if (choice == null) return option.id == null && !option.entireGroup;
+            if (choice == null) return option.isDefault;
             if (choice.entireGroup) return option.entireGroup && choice.group == option.group;
-            if (option.id == null) return string.IsNullOrEmpty(choice.id) && string.IsNullOrEmpty(choice.group);
+            if (option.isDefault) return string.IsNullOrEmpty(choice.id) && string.IsNullOrEmpty(choice.group);
             return !string.IsNullOrEmpty(choice.id) && choice.id == option.id;
         }
 
@@ -2433,8 +2636,17 @@ namespace KeepStyle
                     Material coloredMaterial = null;
                     Material coloredGlass = null;
                     Texture2D tintedAlbedo = null;
+                    Mesh groundedMesh = null;
                     try
                     {
+                        Mesh captureMesh = preview.mesh;
+                        float groundY = GetStylePreviewGroundY(request);
+                        groundedMesh = CreateGroundClippedPreviewMesh(preview.mesh, groundY);
+                        if (groundedMesh != null)
+                        {
+                            preview.owned.Add(groundedMesh);
+                            captureMesh = groundedMesh;
+                        }
                         Material buildingMaterial = request.family?.lod0Sets != null && request.index >= 0 && request.index < request.family.lod0Sets.Length
                             ? request.family.lod0Sets[request.index]?.material : null;
                         Material previewSourceMaterial = preview.material != null ? preview.material : buildingMaterial;
@@ -2466,7 +2678,7 @@ namespace KeepStyle
                                 try
                                 {
                                     previewProps = CreateStylePreviewProps(request, generator);
-                                    yield return generator.CapturePreviewCoroutine(preview.mesh, coloredMaterial, 256, 3f, captured => sprite = captured,
+                                    yield return generator.CapturePreviewCoroutine(captureMesh, coloredMaterial, 256, 3f, captured => sprite = captured,
                                         preview.rotationY, 0f, null, coloredGlass, 0f);
                                 }
                                 finally
@@ -2502,6 +2714,147 @@ namespace KeepStyle
                 yield return null;
             }
             stylePreviewQueueRunning = false;
+        }
+
+        private struct PreviewVertex
+        {
+            public Vector3 position;
+            public Vector3 normal;
+            public Vector2 uv;
+            public Vector2 uv2;
+            public Color color;
+            public Vector4 tangent;
+
+            public static PreviewVertex Lerp(PreviewVertex a, PreviewVertex b, float t, float groundY)
+            {
+                PreviewVertex result = new PreviewVertex
+                {
+                    position = Vector3.LerpUnclamped(a.position, b.position, t),
+                    normal = Vector3.LerpUnclamped(a.normal, b.normal, t),
+                    uv = Vector2.LerpUnclamped(a.uv, b.uv, t),
+                    uv2 = Vector2.LerpUnclamped(a.uv2, b.uv2, t),
+                    color = Color.LerpUnclamped(a.color, b.color, t),
+                    tangent = Vector4.LerpUnclamped(a.tangent, b.tangent, t)
+                };
+                result.position.y = groundY;
+                if (result.normal.sqrMagnitude > 0.0001f) result.normal.Normalize();
+                Vector3 tangentDirection = new Vector3(result.tangent.x, result.tangent.y, result.tangent.z);
+                if (tangentDirection.sqrMagnitude > 0.0001f)
+                {
+                    tangentDirection.Normalize();
+                    result.tangent.x = tangentDirection.x;
+                    result.tangent.y = tangentDirection.y;
+                    result.tangent.z = tangentDirection.z;
+                }
+                return result;
+            }
+        }
+
+        private static Mesh CreateGroundClippedPreviewMesh(Mesh source, float groundY)
+        {
+            if (source == null || source.vertexCount == 0 || source.bounds.min.y >= groundY) return null;
+            Vector3[] positions = source.vertices;
+            Vector3[] normals = source.normals;
+            Vector2[] uv = source.uv;
+            Vector2[] uv2 = source.uv2;
+            Color[] colors = source.colors;
+            Vector4[] tangents = source.tangents;
+            List<Vector3> outPositions = new List<Vector3>();
+            List<Vector3> outNormals = new List<Vector3>();
+            List<Vector2> outUv = new List<Vector2>();
+            List<Vector2> outUv2 = new List<Vector2>();
+            List<Color> outColors = new List<Color>();
+            List<Vector4> outTangents = new List<Vector4>();
+            List<int[]> submeshTriangles = new List<int[]>();
+
+            PreviewVertex ReadVertex(int index)
+            {
+                return new PreviewVertex
+                {
+                    position = positions[index],
+                    normal = normals.Length == positions.Length ? normals[index] : Vector3.up,
+                    uv = uv.Length == positions.Length ? uv[index] : Vector2.zero,
+                    uv2 = uv2.Length == positions.Length ? uv2[index] : Vector2.zero,
+                    color = colors.Length == positions.Length ? colors[index] : Color.white,
+                    tangent = tangents.Length == positions.Length ? tangents[index] : new Vector4(1, 0, 0, 1)
+                };
+            }
+
+            int AppendVertex(PreviewVertex vertex)
+            {
+                int index = outPositions.Count;
+                outPositions.Add(vertex.position);
+                outNormals.Add(vertex.normal);
+                outUv.Add(vertex.uv);
+                outUv2.Add(vertex.uv2);
+                outColors.Add(vertex.color);
+                outTangents.Add(vertex.tangent);
+                return index;
+            }
+
+            for (int submesh = 0; submesh < source.subMeshCount; submesh++)
+            {
+                if (source.GetTopology(submesh) != MeshTopology.Triangles)
+                {
+                    submeshTriangles.Add(Array.Empty<int>());
+                    continue;
+                }
+                int[] sourceIndices = source.GetIndices(submesh);
+                List<int> indices = new List<int>();
+                for (int triangle = 0; triangle + 2 < sourceIndices.Length; triangle += 3)
+                {
+                    List<PreviewVertex> polygon = new List<PreviewVertex>
+                    {
+                        ReadVertex(sourceIndices[triangle]),
+                        ReadVertex(sourceIndices[triangle + 1]),
+                        ReadVertex(sourceIndices[triangle + 2])
+                    };
+                    List<PreviewVertex> clipped = new List<PreviewVertex>(4);
+                    PreviewVertex previous = polygon[polygon.Count - 1];
+                    bool previousInside = previous.position.y >= groundY;
+                    foreach (PreviewVertex current in polygon)
+                    {
+                        bool currentInside = current.position.y >= groundY;
+                        if (currentInside != previousInside)
+                        {
+                            float denominator = current.position.y - previous.position.y;
+                            float t = Mathf.Abs(denominator) < 0.000001f ? 0f : (groundY - previous.position.y) / denominator;
+                            clipped.Add(PreviewVertex.Lerp(previous, current, t, groundY));
+                        }
+                        if (currentInside) clipped.Add(current);
+                        previous = current;
+                        previousInside = currentInside;
+                    }
+                    if (clipped.Count < 3) continue;
+                    int first = AppendVertex(clipped[0]);
+                    for (int i = 1; i + 1 < clipped.Count; i++)
+                    {
+                        indices.Add(first);
+                        indices.Add(AppendVertex(clipped[i]));
+                        indices.Add(AppendVertex(clipped[i + 1]));
+                    }
+                }
+                submeshTriangles.Add(indices.ToArray());
+            }
+
+            if (outPositions.Count == 0) return new Mesh { name = source.name + " ground-clipped" };
+            Mesh result = new Mesh
+            {
+                name = source.name + " ground-clipped",
+                indexFormat = outPositions.Count > 65535 ? UnityEngine.Rendering.IndexFormat.UInt32 : UnityEngine.Rendering.IndexFormat.UInt16
+            };
+            result.SetVertices(outPositions);
+            if (normals.Length == positions.Length) result.SetNormals(outNormals);
+            if (uv.Length == positions.Length) result.SetUVs(0, outUv);
+            if (uv2.Length == positions.Length) result.SetUVs(1, outUv2);
+            if (colors.Length == positions.Length) result.SetColors(outColors);
+            if (tangents.Length == positions.Length) result.SetTangents(outTangents);
+            result.subMeshCount = source.subMeshCount;
+            for (int submesh = 0; submesh < submeshTriangles.Count; submesh++)
+                result.SetTriangles(submeshTriangles[submesh], submesh, false);
+            if (normals.Length != positions.Length) result.RecalculateNormals();
+            result.RecalculateBounds();
+            return result;
         }
 
         private static List<GameObject> CreateStylePreviewProps(StylePreviewRequest request, UIPreviewGenerator generator)
@@ -2593,6 +2946,25 @@ namespace KeepStyle
             finally
             {
                 UnityEngine.Object.Destroy(combined);
+            }
+        }
+
+        private static float GetStylePreviewGroundY(StylePreviewRequest request)
+        {
+            try
+            {
+                LotUnit lot = PreviewScratchLotField?.GetValue(null) as LotUnit;
+                if (lot == null || request?.family?.lod0Sets == null || request.index < 0 ||
+                    request.index >= request.family.lod0Sets.Length || LotManager.building == null) return 0f;
+                lot.data.set[0] = (byte)request.index;
+                lot.data.buildingSetID = SGModBuilding.GetID(request.family, request.index);
+                LotBuilding building = LotManager.building;
+                BlockData[] blocks = building.BlockDataOf(lot);
+                return GetStylePreviewNormalizationOffset(lot, building, request.family.lod0Sets[request.index], blocks).y;
+            }
+            catch (Exception)
+            {
+                return 0f;
             }
         }
 
@@ -2840,10 +3212,24 @@ namespace KeepStyle
         {
             if (stylePicker?.window != null)
             {
+                UnregisterStylePickerTooltips(stylePicker);
                 CaptureStylePickerPosition(stylePicker.window.transform as RectTransform);
                 SGModUIResources.CloseWindow(stylePicker.window);
             }
             stylePicker = null;
+        }
+
+        private void UnregisterStylePickerTooltips(StylePicker picker)
+        {
+            if (picker == null) return;
+            foreach (ToolTipTrigger trigger in picker.tooltipTriggers)
+            {
+                if (trigger == null) continue;
+                styleTooltipOptions.Remove(trigger);
+                styleTooltipGroupSelection.Remove(trigger);
+                styleTooltipPalettes.Remove(trigger);
+            }
+            picker.tooltipTriggers.Clear();
         }
 
         private static void SetButtonText(Button button, string text)
@@ -2890,13 +3276,14 @@ namespace KeepStyle
             if (censusStyleButtons.TryGetValue(census, out Button styleButton) &&
                 TryGetStyleOptions(lot, out List<StyleOption> options))
             {
+                options = BuildStyleOptionsWithVariants(lot, options, GetStylePreviewEstates(lot));
                 string currentStyle = TryGetCurrentStyleId(lot, out string styleId) ? styleId : null;
                 StyleOption current = options.Find(option => option.id == currentStyle);
                 keepStyles.TryGetValue(lot.data.lotIndex, out string savedChoice);
                 StyleChoice choice = DecodeChoice(savedChoice);
                 List<StyleOption> tooltipStyles = new List<StyleOption>();
                 if (choice != null && choice.entireGroup)
-                    tooltipStyles.AddRange(options.FindAll(option => option.id != null && option.group == choice.group));
+                    tooltipStyles.AddRange(options.FindAll(option => option.group == choice.group));
                 else if (current != null) tooltipStyles.Add(current);
                 string caption = choice != null && choice.entireGroup ? NormalStyleName(choice.group) :
                     current == null ? "Default" : StyleItemLabel(current.label);
@@ -3105,6 +3492,189 @@ namespace KeepStyle
             return true;
         }
 
+        private static List<EstateType> GetStylePreviewEstates(LotUnit lot)
+        {
+            List<EstateType> estates = new List<EstateType>();
+            if (lot == null || lot.rci == RCI.S) return estates;
+
+            EstateType baseEstate = EstateUtils.GetDefaultEstate(lot.rci);
+            RCI baseRci = EstateUtils.GetRCI(baseEstate);
+            EstateType current = baseEstate;
+            HashSet<EstateType> seen = new HashSet<EstateType>();
+            for (int depth = 0; depth < 8 && seen.Add(current); depth++)
+            {
+                estates.Add(current);
+                EstateType next = EstateUtils.GetEstateAbove(current);
+                if (next == current || EstateUtils.GetRCI(next) != baseRci) break;
+                current = next;
+            }
+            return estates;
+        }
+
+        private static BuildingSets GetBuildingFamilyForEstate(LotUnit lot, EstateType estate)
+        {
+            if (lot?.data == null || Assets._ == null) return null;
+            byte previousEstate = lot.data.estate;
+            try
+            {
+                lot.data.estate = (byte)estate;
+                BuildingSets family = Assets._.GetBuildingSets(lot);
+                return family != null && family.estate == estate ? family : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            finally
+            {
+                lot.data.estate = previousEstate;
+            }
+        }
+
+        private static List<StyleOption> BuildStyleOptionsWithVariants(LotUnit lot, List<StyleOption> currentOptions,
+            List<EstateType> previewEstates)
+        {
+            if (lot == null || currentOptions == null || previewEstates == null || previewEstates.Count < 2)
+                return currentOptions ?? new List<StyleOption>();
+
+            StringBuilder cacheKeyBuilder = new StringBuilder();
+            try
+            {
+                BuildingSets activeFamily = Assets._.GetBuildingSets(lot);
+                cacheKeyBuilder.Append(SGModBuilding.FamilyKey(activeFamily)).Append('|')
+                    .Append((byte)lot.estate).Append('|').Append(lot.data.floorsReal).Append('|');
+                foreach (EstateType estate in previewEstates) cacheKeyBuilder.Append((byte)estate).Append(',');
+                cacheKeyBuilder.Append('|');
+                foreach (StyleOption option in currentOptions) cacheKeyBuilder.Append(option.id).Append(';');
+            }
+            catch (Exception) { }
+            string cacheKey = cacheKeyBuilder.ToString();
+            if (!string.IsNullOrEmpty(cacheKey) && styleVariantOptionsCache.TryGetValue(cacheKey, out List<StyleOption> cached))
+                return cached;
+
+            List<StyleOption> result = new List<StyleOption>();
+            Dictionary<string, StyleOption> byDisplay = new Dictionary<string, StyleOption>(StringComparer.Ordinal);
+            foreach (EstateType estate in previewEstates)
+            {
+                BuildingSets family = GetBuildingFamilyForEstate(lot, estate);
+                if (family?.lod0Sets == null) continue;
+                for (int index = 0; index < family.lod0Sets.Length; index++)
+                {
+                    Set prefab = family.lod0Sets[index];
+                    if (prefab == null) continue;
+                    StyleOption display = GetStyleDisplay(prefab, index);
+                    string key = StyleDisplayKey(display.group, display.label);
+                    if (!byDisplay.TryGetValue(key, out StyleOption option))
+                    {
+                        option = new StyleOption { label = display.label, group = display.group };
+                        byDisplay[key] = option;
+                        result.Add(option);
+                    }
+
+                    if (option.variants.Exists(variant => variant.estate == estate)) continue;
+                    StyleOption variantOption = new StyleOption
+                    {
+                        id = SGModBuilding.GetID(family, index),
+                        label = display.label,
+                        group = display.group,
+                        index = index,
+                        family = family,
+                        estate = estate,
+                        hasEstate = true
+                    };
+                    option.variants.Add(variantOption);
+                    if (estate == (EstateType)lot.data.estate)
+                    {
+                        option.id = variantOption.id;
+                        option.index = index;
+                        option.family = family;
+                        option.estate = estate;
+                        option.hasEstate = true;
+                    }
+                }
+            }
+
+            // Preserve options from the active family if a mod family lookup
+            // temporarily failed for one of the other income classes.
+            foreach (StyleOption current in currentOptions)
+            {
+                string key = StyleDisplayKey(current.group, current.label);
+                if (!byDisplay.TryGetValue(key, out StyleOption option))
+                {
+                    option = new StyleOption
+                    {
+                        id = current.id,
+                        label = current.label,
+                        group = current.group,
+                        index = current.index,
+                        family = current.family
+                    };
+                    byDisplay[key] = option;
+                    result.Add(option);
+                }
+                EstateType currentEstate = (EstateType)lot.data.estate;
+                if (!option.variants.Exists(variant => variant.estate == currentEstate))
+                {
+                    option.variants.Add(new StyleOption
+                    {
+                        id = current.id,
+                        label = current.label,
+                        group = current.group,
+                        index = current.index,
+                        family = current.family,
+                        estate = currentEstate,
+                        hasEstate = true
+                    });
+                    option.id = current.id;
+                    option.index = current.index;
+                    option.family = current.family;
+                    option.estate = currentEstate;
+                    option.hasEstate = true;
+                }
+            }
+            foreach (StyleOption option in result) option.previewEstates = previewEstates;
+            if (!string.IsNullOrEmpty(cacheKey)) styleVariantOptionsCache[cacheKey] = result;
+            return result;
+        }
+
+        private static StyleOption GetStyleVariant(StyleOption option, EstateType estate)
+        {
+            if (option == null) return null;
+            if (option.hasEstate && option.estate == estate) return option;
+            return option.variants.Find(variant => variant.hasEstate && variant.estate == estate);
+        }
+
+        private static string StyleVariantLabel(EstateType estate, List<EstateType> estates)
+        {
+            if (estates == null || estates.Count <= 0) return string.Empty;
+            int index = estates.IndexOf(estate);
+            if (index < 0) return estate.ToString();
+            if (EstateUtils.GetRCI(estate) == RCI.R)
+                return index == 0 ? "low" : index == 1 ? "mid" : "high";
+            return index == 0 ? "simple" : "advanced";
+        }
+
+        private static string StyleAvailabilitySuffix(StyleOption option, List<EstateType> estates)
+        {
+            if (option == null || estates == null || estates.Count < 2) return string.Empty;
+            List<string> available = new List<string>();
+            foreach (EstateType estate in estates)
+                if (GetStyleVariant(option, estate) != null) available.Add(StyleVariantLabel(estate, estates));
+            return available.Count == estates.Count || available.Count == 0
+                ? string.Empty : " (" + string.Join(", ", available) + ")";
+        }
+
+        private static string GroupAvailabilitySuffix(List<StyleOption> options, string group, List<EstateType> estates)
+        {
+            if (options == null || estates == null || estates.Count < 2) return string.Empty;
+            List<string> available = new List<string>();
+            foreach (EstateType estate in estates)
+                if (options.Exists(option => option.group == group && GetStyleVariant(option, estate) != null))
+                    available.Add(StyleVariantLabel(estate, estates));
+            return available.Count == estates.Count || available.Count == 0
+                ? string.Empty : " (" + string.Join(", ", available) + ")";
+        }
+
         private static string ChoiceForStyle(LotUnit lot, string styleId)
         {
             if (TryGetStyleOptions(lot, out List<StyleOption> options))
@@ -3135,7 +3705,8 @@ namespace KeepStyle
                 HideStyleTooltipPreview(tooltip);
                 return;
             }
-            options = options.FindAll(option => option != null && !string.IsNullOrEmpty(option.id) && option.family != null);
+            options = options.FindAll(option => option != null &&
+                ((!string.IsNullOrEmpty(option.id) && option.family != null) || option.variants.Count > 0));
             if (options.Count == 0)
             {
                 HideStyleTooltipPreview(tooltip);
@@ -3148,7 +3719,7 @@ namespace KeepStyle
             string paletteKey = paletteState == null ? "none" : paletteState.paletteIndex + ":" + paletteState.primaryColor + ":" + paletteState.secondaryColor;
             string heading = GetStyleTooltipGroupHeading(options);
             string previewKey = heading + "|" + (groupPreview ? "group|" : "style|") + paletteKey + "|" +
-                string.Join("|", options.ConvertAll(option => SGModBuilding.FamilyKey(option.family) + ":" + option.id));
+                string.Join("|", options.ConvertAll(StyleOptionPreviewKey));
             StyleTooltipPreview state = GetStyleTooltipPreview(tooltip);
             if (state.key == previewKey && state.panel != null && state.panel.gameObject.activeSelf) return;
             if (state.panel != null)
@@ -3166,23 +3737,34 @@ namespace KeepStyle
             if (tooltip.backgroundImage != null) tooltip.backgroundImage.enabled = false;
             state.key = previewKey;
             RectTransform canvasRect = tooltip.canvasRect;
-            float panelWidth = Mathf.Min(1280, Mathf.Max(760, canvasRect.rect.width - 80));
-            int columns = groupPreview ? (panelWidth >= 1200 ? 4 : panelWidth >= 860 ? 3 : 2) : 1;
-            float tileGap = groupPreview ? 8 : 0;
-            int rows = groupPreview ? Mathf.CeilToInt(options.Count / (float)columns) : 1;
-            float paletteHeight = paletteState == null ? 0 : 136;
-            float titleHeight = GetStyleTooltipHeadingHeight(heading, panelWidth, canvasRect.rect.height);
-            float tileSize = groupPreview ? 304 : 340;
-            float previewSize = groupPreview ? 224 : 256;
-            if (groupPreview)
+            const float tileGap = 16f;
+            float screenAspect = canvasRect.rect.width / Mathf.Max(1f, canvasRect.rect.height);
+            float maxPanelHeight = Mathf.Max(240f, canvasRect.rect.height - 48f);
+            float maxPanelWidth = Mathf.Min(canvasRect.rect.width - 48f, maxPanelHeight * screenAspect);
+            float paletteHeight = paletteState == null ? 0f : 136f;
+            List<StyleTooltipCard> cards = new List<StyleTooltipCard>();
+            foreach (StyleOption option in options)
             {
-                float availableRowsHeight = Mathf.Max(156, canvasRect.rect.height - 64 - titleHeight - paletteHeight - 24);
-                float maxTileHeight = (availableRowsHeight - Mathf.Max(0, rows - 1) * tileGap) / rows;
-                tileSize = Mathf.Max(152, Mathf.Min(tileSize, maxTileHeight));
-                previewSize = Mathf.Max(72, Mathf.Min(previewSize, tileSize - 80));
+                cards.Add(new StyleTooltipCard { option = option, modelGroups = GroupIdenticalIncomeModels(option) });
             }
-            float panelHeight = titleHeight + paletteHeight + rows * (tileSize + tileGap) + 24;
 
+            StyleTooltipLayout layout = CalculateStyleTooltipLayout(cards, heading, paletteState, canvasRect,
+                maxPanelWidth, maxPanelHeight, screenAspect, paletteHeight, tileGap);
+            float panelWidth = layout.panelWidth;
+            float panelHeight = layout.panelHeight;
+            float titleHeight = layout.titleHeight;
+            float topOffset = layout.topOffset;
+            float previewSize = layout.previewSize;
+            float tileHeight = layout.tileHeight;
+            float contentHeight = layout.contentHeight;
+            List<List<StyleTooltipCard>> flowRows = layout.rows;
+            List<float> flowRowWidths = layout.rowWidths;
+            float availableWidth = panelWidth - 64f;
+            for (int rowIndex = 0; rowIndex < flowRows.Count; rowIndex++)
+            {
+                float rowOffset = Mathf.Max(0f, (availableWidth - flowRowWidths[rowIndex]) * .5f);
+                foreach (StyleTooltipCard card in flowRows[rowIndex]) card.x += rowOffset;
+            }
             GameObject panelObject = new GameObject("Keep Style Tooltip Overlay", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(CanvasGroup));
             panelObject.transform.SetParent(canvasRect, false);
             state.panel = panelObject.GetComponent<RectTransform>();
@@ -3209,21 +3791,279 @@ namespace KeepStyle
             CreateStyleTooltipHeading(state.panel, heading, titleHeight);
             if (paletteState != null) CreateStyleTooltipPaletteRow(state.panel, paletteState, titleHeight);
 
-            for (int i = 0; i < options.Count; i++)
+            GameObject contentObject = new GameObject("Style Tooltip Preview Content", typeof(RectTransform));
+            contentObject.transform.SetParent(state.panel, false);
+            state.content = contentObject.GetComponent<RectTransform>();
+            state.content.anchorMin = new Vector2(0, 1);
+            state.content.anchorMax = new Vector2(1, 1);
+            state.content.pivot = new Vector2(.5f, 1);
+            state.content.anchoredPosition = new Vector2(0, -topOffset);
+            state.content.sizeDelta = new Vector2(-32, contentHeight);
+
+            foreach (List<StyleTooltipCard> row in flowRows)
             {
-                StyleOption option = options[i];
-                RectTransform tile = CreateStyleTooltipTile(state.panel, i, columns, tileSize, tileGap, previewSize,
-                    titleHeight + paletteHeight + 8, option);
-                Image preview = tile.Find("Preview").GetComponent<Image>();
-                RequestStylePreview(option, sprite =>
+                foreach (StyleTooltipCard card in row)
                 {
-                    if (sprite == null || tooltip == null || tooltip.hovered == null ||
-                        !styleTooltipImages.TryGetValue(tooltip, out StyleTooltipPreview current) || current.key != previewKey || preview == null) return;
-                    preview.sprite = sprite;
-                    preview.color = Color.white;
-                    preview.preserveAspect = true;
-                });
+                    RectTransform tile = CreateStyleTooltipTile(state.content, card, tileHeight, previewSize);
+                    RectTransform previewPanel = state.panel;
+                    for (int modelIndex = 0; modelIndex < card.modelGroups.Count; modelIndex++)
+                    {
+                        StyleOption variant = card.modelGroups[modelIndex][0];
+                        Image preview = tile.Find("Preview " + modelIndex)?.GetComponent<Image>();
+                        if (preview == null) continue;
+                        RequestStylePreview(variant, sprite =>
+                        {
+                            if (sprite == null || preview == null || state.panel != previewPanel) return;
+                            preview.sprite = sprite;
+                            preview.color = Color.white;
+                            preview.preserveAspect = true;
+                        });
+                    }
+                }
             }
+        }
+
+        private static StyleTooltipLayout CalculateStyleTooltipLayout(List<StyleTooltipCard> cards, string heading,
+            TooltipPaletteState paletteState, RectTransform canvasRect, float maxPanelWidth, float maxPanelHeight,
+            float screenAspect, float paletteHeight, float tileGap)
+        {
+            float paletteWidth = 0f;
+            if (paletteState != null && ColorManager._?.wallColorSets != null &&
+                paletteState.paletteIndex >= 0 && paletteState.paletteIndex < ColorManager._.wallColorSets.Length)
+            {
+                ColorSet palette = ColorManager._.wallColorSets[paletteState.paletteIndex];
+                int colorCount = palette?.colorSet?.Length ?? 0;
+                if (colorCount > 0) paletteWidth = 48f + (colorCount - 1) * 54f + 48f;
+            }
+
+            for (float previewSize = 256f; previewSize >= 8f; previewSize -= 8f)
+            {
+                float tileHeight = previewSize + 144f;
+                float widestCard = 0f;
+                foreach (StyleTooltipCard card in cards)
+                    widestCard = Mathf.Max(widestCard, previewSize * Mathf.Max(1, card.modelGroups.Count));
+                float minWidth = Mathf.Max(400f, widestCard + 64f, paletteWidth + 16f);
+                if (minWidth > maxPanelWidth) continue;
+
+                for (float panelWidth = minWidth; panelWidth <= maxPanelWidth + .1f; panelWidth += 16f)
+                {
+                    float titleHeight = GetStyleTooltipHeadingHeight(heading, panelWidth, canvasRect.rect.height);
+                    float topOffset = titleHeight + paletteHeight + 8f;
+                    List<float> rowWidths;
+                    List<List<StyleTooltipCard>> rows = PackStyleTooltipCards(cards, previewSize, tileHeight,
+                        panelWidth - 64f, tileGap, out rowWidths);
+                    float contentHeight = rows.Count * tileHeight + Mathf.Max(0, rows.Count - 1) * tileGap;
+                    float requiredHeight = topOffset + contentHeight + 16f;
+                    float panelHeight = panelWidth / Mathf.Max(.1f, screenAspect);
+                    if (requiredHeight <= panelHeight && panelHeight <= maxPanelHeight + .1f)
+                    {
+                        return new StyleTooltipLayout
+                        {
+                            panelWidth = panelWidth,
+                            panelHeight = panelHeight,
+                            titleHeight = titleHeight,
+                            topOffset = topOffset,
+                            previewSize = previewSize,
+                            tileHeight = tileHeight,
+                            contentHeight = contentHeight,
+                            rows = rows,
+                            rowWidths = rowWidths
+                        };
+                    }
+                }
+            }
+
+            // The smallest preview is the last-resort fit for unusually large style groups.
+            float fallbackPreviewSize = 8f;
+            float fallbackTileHeight = fallbackPreviewSize + 144f;
+            float fallbackTitleHeight = GetStyleTooltipHeadingHeight(heading, maxPanelWidth, canvasRect.rect.height);
+            float fallbackTopOffset = fallbackTitleHeight + paletteHeight + 8f;
+            List<float> fallbackRowWidths;
+            List<List<StyleTooltipCard>> fallbackRows = PackStyleTooltipCards(cards, fallbackPreviewSize,
+                fallbackTileHeight, maxPanelWidth - 64f, tileGap, out fallbackRowWidths);
+            float fallbackContentHeight = fallbackRows.Count * fallbackTileHeight + Mathf.Max(0, fallbackRows.Count - 1) * tileGap;
+            float fallbackRequiredHeight = fallbackTopOffset + fallbackContentHeight + 16f;
+            float fallbackHeight = Mathf.Max(maxPanelWidth / Mathf.Max(.1f, screenAspect), fallbackRequiredHeight);
+            return new StyleTooltipLayout
+            {
+                panelWidth = maxPanelWidth,
+                panelHeight = fallbackHeight,
+                titleHeight = fallbackTitleHeight,
+                topOffset = fallbackTopOffset,
+                previewSize = fallbackPreviewSize,
+                tileHeight = fallbackTileHeight,
+                contentHeight = fallbackContentHeight,
+                rows = fallbackRows,
+                rowWidths = fallbackRowWidths
+            };
+        }
+        private static List<List<StyleTooltipCard>> PackStyleTooltipCards(List<StyleTooltipCard> cards,
+            float previewSize, float tileHeight, float availableWidth, float tileGap, out List<float> rowWidths)
+        {
+            List<List<StyleTooltipCard>> rows = new List<List<StyleTooltipCard>>();
+            rowWidths = new List<float>();
+            foreach (StyleTooltipCard card in cards)
+            {
+                card.width = previewSize * Mathf.Max(1, card.modelGroups.Count);
+                if (rows.Count == 0 || rowWidths[rowWidths.Count - 1] + tileGap + card.width > availableWidth)
+                {
+                    rows.Add(new List<StyleTooltipCard>());
+                    rowWidths.Add(0f);
+                }
+                int rowIndex = rows.Count - 1;
+                float x = rowWidths[rowIndex] == 0f ? 0f : rowWidths[rowIndex] + tileGap;
+                card.x = x;
+                card.y = rowIndex * (tileHeight + tileGap);
+                rows[rowIndex].Add(card);
+                rowWidths[rowIndex] = x + card.width;
+            }
+            return rows;
+        }
+
+        private static List<List<StyleOption>> GroupIdenticalIncomeModels(StyleOption option)
+        {
+            List<List<StyleOption>> groups = new List<List<StyleOption>>();
+            List<StyleOption> variants = option?.variants != null && option.variants.Count > 0
+                ? option.variants : option == null ? new List<StyleOption>() : new List<StyleOption> { option };
+            foreach (StyleOption variant in variants)
+            {
+                List<StyleOption> match = groups.Find(group => group.Count > 0 && SameStyleModel(group[0], variant));
+                if (match == null)
+                {
+                    match = new List<StyleOption>();
+                    groups.Add(match);
+                }
+                match.Add(variant);
+            }
+            LogLowHighModelMerge(option, variants);
+            return groups;
+        }
+
+        private static void LogLowHighModelMerge(StyleOption option, List<StyleOption> variants)
+        {
+            if (option == null || variants == null || option.previewEstates == null) return;
+            StyleOption low = variants.Find(variant => variant.hasEstate &&
+                string.Equals(StyleVariantLabel(variant.estate, option.previewEstates), "low", StringComparison.Ordinal));
+            StyleOption mid = variants.Find(variant => variant.hasEstate &&
+                string.Equals(StyleVariantLabel(variant.estate, option.previewEstates), "mid", StringComparison.Ordinal));
+            StyleOption high = variants.Find(variant => variant.hasEstate &&
+                string.Equals(StyleVariantLabel(variant.estate, option.previewEstates), "high", StringComparison.Ordinal));
+            if (low == null || mid == null || high == null || !SameStyleModel(low, high) ||
+                SameStyleModel(low, mid) || SameStyleModel(mid, high)) return;
+
+            string key = option.group + "/" + option.label + "/" + GetStylePrefab(low)?.GetInstanceID() + "/" +
+                GetStylePrefab(mid)?.GetInstanceID() + "/" + GetStylePrefab(high)?.GetInstanceID();
+            if (!loggedIncomeModelComparisons.Add(key)) return;
+            StringBuilder message = new StringBuilder();
+            message.AppendLine("income-model low-high merged; style=" + option.group + " / " + option.label);
+            message.AppendLine(DescribeIncomeStyle("low", low));
+            message.AppendLine(DescribeIncomeStyle("mid", mid));
+            message.AppendLine(DescribeIncomeStyle("high", high));
+            message.AppendLine(DescribeIncomeModelComparison("low", low, "mid", mid));
+            message.AppendLine(DescribeIncomeModelComparison("low", low, "high", high));
+            message.AppendLine(DescribeIncomeModelComparison("mid", mid, "high", high));
+            try
+            {
+                string folder = Instance?.SettingsFolder;
+                if (string.IsNullOrEmpty(folder)) return;
+                Directory.CreateDirectory(folder);
+                File.AppendAllText(Path.Combine(folder, "KeepStyle.log"),
+                    DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message);
+            }
+            catch (Exception) { }
+        }
+
+        private static string DescribeIncomeStyle(string income, StyleOption option)
+        {
+            Set style = GetStylePrefab(option);
+            if (style == null) return income + ": prefab missing";
+            StringBuilder detail = new StringBuilder();
+            detail.Append(income).Append(": set=").Append(style.name).Append('#').Append(style.GetInstanceID())
+                .Append(" material=").Append(style.material == null ? "null" : style.material.name + "#" + style.material.GetInstanceID());
+            for (int subset = 0; subset < Set.SubSetCount; subset++)
+            {
+                GameObject[] sections = style.GetSubSetArray(subset);
+                detail.Append(" subset").Append(subset).Append('[');
+                if (sections != null)
+                {
+                    for (int index = 0; index < sections.Length; index++)
+                    {
+                        if (index > 0) detail.Append(',');
+                        GameObject section = sections[index];
+                        detail.Append(section == null ? "null" : section.name + "#" + section.GetInstanceID());
+                    }
+                }
+                detail.Append(']');
+            }
+            return detail.ToString();
+        }
+
+        private static string DescribeIncomeModelComparison(string leftName, StyleOption left, string rightName, StyleOption right)
+        {
+            Set leftSet = GetStylePrefab(left);
+            Set rightSet = GetStylePrefab(right);
+            StringBuilder detail = new StringBuilder(leftName).Append('-').Append(rightName)
+                .Append(" sameModel=").Append(SameStyleModel(left, right))
+                .Append(" sameMaterial=").Append(leftSet != null && rightSet != null && leftSet.material == rightSet.material);
+            for (int subset = 0; subset < Set.SubSetCount; subset++)
+            {
+                GameObject[] leftSections = leftSet?.GetSubSetArray(subset);
+                GameObject[] rightSections = rightSet?.GetSubSetArray(subset);
+                bool same = leftSections == null && rightSections == null || leftSections != null && rightSections != null &&
+                    leftSections.Length == rightSections.Length;
+                if (same && leftSections != null)
+                    for (int index = 0; index < leftSections.Length; index++)
+                        if (!ReferenceEquals(leftSections[index], rightSections[index])) { same = false; break; }
+                detail.Append(" subset").Append(subset).Append('=').Append(same ? "same" : "diff");
+            }
+            return detail.ToString();
+        }
+
+        private static Set GetStylePrefab(StyleOption option)
+        {
+            return option?.family?.lod0Sets != null && option.index >= 0 && option.index < option.family.lod0Sets.Length
+                ? option.family.lod0Sets[option.index] : null;
+        }
+
+        private static bool SameStyleModel(StyleOption left, StyleOption right)
+        {
+            Set leftSet = GetStylePrefab(left);
+            Set rightSet = GetStylePrefab(right);
+            if (leftSet == null || rightSet == null) return false;
+            if (ReferenceEquals(leftSet, rightSet)) return true;
+            if (leftSet.material != rightSet.material) return false;
+            bool hasSections = false;
+            for (int subset = 0; subset < Set.SubSetCount; subset++)
+            {
+                GameObject[] leftSections = leftSet.GetSubSetArray(subset);
+                GameObject[] rightSections = rightSet.GetSubSetArray(subset);
+                if (leftSections == null || rightSections == null)
+                {
+                    if (leftSections != rightSections) return false;
+                    continue;
+                }
+                if (leftSections.Length != rightSections.Length) return false;
+                if (leftSections.Length > 0) hasSections = true;
+                for (int section = 0; section < leftSections.Length; section++)
+                    if (!ReferenceEquals(leftSections[section], rightSections[section])) return false;
+            }
+            return hasSections;
+        }
+
+        private static string StyleOptionPreviewKey(StyleOption option)
+        {
+            StringBuilder key = new StringBuilder();
+            if (option != null && option.variants.Count > 0)
+            {
+                foreach (StyleOption variant in option.variants)
+                    key.Append((byte)variant.estate).Append(':').Append(SGModBuilding.FamilyKey(variant.family))
+                        .Append(':').Append(variant.id).Append(';');
+            }
+            else if (option != null)
+            {
+                key.Append(SGModBuilding.FamilyKey(option.family)).Append(':').Append(option.id);
+            }
+            return option?.group + "/" + option?.label + "=" + key;
         }
 
         private StyleTooltipPreview GetStyleTooltipPreview(ToolTip tooltip)
@@ -3392,34 +4232,62 @@ namespace KeepStyle
             if (group != null && tooltip.canvasGroup != null) group.alpha = tooltip.canvasGroup.alpha;
         }
 
-        private static RectTransform CreateStyleTooltipTile(RectTransform panel, int index, int columns,
-            float tileSize, float tileGap, float previewSize, float topOffset, StyleOption option)
+        private static RectTransform CreateStyleTooltipTile(RectTransform panel, StyleTooltipCard card,
+            float tileSize, float previewSize)
         {
+            StyleOption option = card.option;
             GameObject tileObject = new GameObject("Style " + option.label, typeof(RectTransform));
             tileObject.transform.SetParent(panel, false);
             RectTransform tile = tileObject.GetComponent<RectTransform>();
             tile.anchorMin = new Vector2(0, 1);
             tile.anchorMax = new Vector2(0, 1);
             tile.pivot = new Vector2(0, 1);
-            float panelWidth = panel.rect.width > 0 ? panel.rect.width : columns == 1 ? tileSize : 560;
-            float columnWidth = Mathf.Max(previewSize + 8,
-                (panelWidth - 16 - Mathf.Max(0, columns - 1) * tileGap) / columns);
-            float x = 8 + (index % columns) * (columnWidth + tileGap);
-            float y = -topOffset - (index / columns) * (tileSize + tileGap);
-            tile.anchoredPosition = new Vector2(x, y);
-            tile.sizeDelta = new Vector2(columnWidth, tileSize);
+            tile.anchoredPosition = new Vector2(card.x, -card.y);
+            tile.sizeDelta = new Vector2(card.width, tileSize);
 
-            GameObject previewObject = new GameObject("Preview", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
-            previewObject.transform.SetParent(tile, false);
-            RectTransform previewRect = previewObject.GetComponent<RectTransform>();
-            previewRect.anchorMin = new Vector2(.5f, 1);
-            previewRect.anchorMax = new Vector2(.5f, 1);
-            previewRect.pivot = new Vector2(.5f, 1);
-            previewRect.anchoredPosition = new Vector2(0, -8);
-            previewRect.sizeDelta = new Vector2(previewSize, previewSize);
-            Image preview = previewObject.GetComponent<Image>();
-            preview.raycastTarget = false;
-            preview.preserveAspect = true;
+            for (int modelIndex = 0; modelIndex < card.modelGroups.Count; modelIndex++)
+            {
+                List<StyleOption> sameModelVariants = card.modelGroups[modelIndex];
+                StyleOption variant = sameModelVariants[0];
+                float imageX = previewSize * modelIndex;
+                float centerX = imageX + previewSize * .5f;
+                GameObject previewObject = new GameObject("Preview " + modelIndex, typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+                previewObject.transform.SetParent(tile, false);
+                RectTransform previewRect = previewObject.GetComponent<RectTransform>();
+                previewRect.anchorMin = new Vector2(0, 1);
+                previewRect.anchorMax = new Vector2(0, 1);
+                previewRect.pivot = new Vector2(0, 1);
+                previewRect.anchoredPosition = new Vector2(imageX, -8);
+                previewRect.sizeDelta = new Vector2(previewSize, previewSize);
+                Image preview = previewObject.GetComponent<Image>();
+                preview.raycastTarget = false;
+                preview.preserveAspect = true;
+
+                GameObject tierObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, tile, false);
+                tierObject.name = "Income label " + modelIndex;
+                TMP_Text tier = tierObject.GetComponent<TMP_Text>();
+                tier.enabled = true;
+                List<string> incomeLabels = new List<string>();
+                foreach (StyleOption sameModelVariant in sameModelVariants)
+                    if (sameModelVariant.hasEstate)
+                        incomeLabels.Add(StyleVariantLabel(sameModelVariant.estate, option.previewEstates));
+                tier.text = incomeLabels.Count == 0 ? string.Empty : "(" + string.Join(", ", incomeLabels) + ")";
+                tier.color = ColorManager._.lightWhiteSG;
+                tier.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
+                tier.fontSize = Mathf.Clamp(previewSize * 0.07f, 9f, 17f);
+                tier.enableAutoSizing = false;
+                tier.enableWordWrapping = false;
+                tier.alignment = TextAlignmentOptions.Center;
+                tier.raycastTarget = false;
+                RectTransform tierRect = tier.rectTransform;
+                tierRect.anchorMin = new Vector2(0, 1);
+                tierRect.anchorMax = new Vector2(0, 1);
+                tierRect.pivot = new Vector2(.5f, 1);
+                tierRect.anchoredPosition = new Vector2(centerX, -previewSize - 10);
+                tierRect.sizeDelta = new Vector2(previewSize, 22);
+                LayoutElement tierLayout = tier.GetComponent<LayoutElement>();
+                if (tierLayout != null) tierLayout.ignoreLayout = true;
+            }
 
             GameObject labelObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, tile, false);
             labelObject.name = "Style Name";
@@ -3428,18 +4296,18 @@ namespace KeepStyle
             label.text = StyleItemLabel(option.label) + "\n" + NormalStyleName(option.group);
             label.color = Color.white;
             label.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
-            label.fontSize = 20;
+            label.fontSize = Mathf.Clamp(previewSize * 0.078125f, 9f, 20f);
             label.enableAutoSizing = false;
             label.enableWordWrapping = true;
             label.alignment = TextAlignmentOptions.Center;
             label.overflowMode = TextOverflowModes.Overflow;
             label.raycastTarget = false;
             RectTransform labelRect = label.rectTransform;
-            labelRect.anchorMin = Vector2.zero;
+            labelRect.anchorMin = new Vector2(0, 0);
             labelRect.anchorMax = new Vector2(1, 0);
             labelRect.pivot = new Vector2(.5f, 0);
-            labelRect.offsetMin = new Vector2(4, 0);
-            labelRect.offsetMax = new Vector2(-4, tileSize - previewSize - 8);
+            labelRect.offsetMin = new Vector2(4, 2);
+            labelRect.offsetMax = new Vector2(-4, tileSize - previewSize - 42);
             LayoutElement labelLayout = label.GetComponent<LayoutElement>();
             if (labelLayout != null) labelLayout.ignoreLayout = true;
             return tile;
@@ -3532,15 +4400,15 @@ namespace KeepStyle
         private static string StyleGroup(Set style, string label)
         {
             int slash = string.IsNullOrEmpty(label) ? -1 : label.IndexOf('/');
-            if (slash > 0) return NormalStyleName(label.Substring(0, slash).Trim());
+            if (slash > 0) return NormalizeStyleGroup(NormalStyleName(label.Substring(0, slash).Trim()));
             if (!string.IsNullOrEmpty(style.contentID))
             {
                 int idSlash = style.contentID.IndexOf('/');
                 string modId = idSlash > 0 ? style.contentID.Substring(0, idSlash) : style.contentID;
                 SGMod mod = SGModManager.Mods.Find(candidate => candidate.manifest != null && candidate.manifest.id == modId);
-                return NormalStyleName(mod == null ? modId : mod.Title);
+                return NormalizeStyleGroup(NormalStyleName(mod == null ? modId : mod.Title));
             }
-            return BuiltInGroupName;
+            return NormalizeStyleGroup(BuiltInGroupName);
         }
 
         private static string NormalStyleName(string value)
