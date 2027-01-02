@@ -106,6 +106,7 @@ namespace KeepStyle
             public float windowPositionX;
             public float windowPositionY;
             public bool multiSelectEnabled;
+            public bool groupTooltipsEnabled = true;
             public List<ConstructionTabState> constructionTabs = new List<ConstructionTabState>();
         }
 
@@ -240,6 +241,8 @@ namespace KeepStyle
             public StyleChoice draftChoice;
             public bool multiSelect;
             public Button multiSelectButton;
+            public bool groupTooltipsEnabled;
+            public Button groupTooltipsButton;
             public Button defaultButton;
             public Button selectAllButton;
             public Button selectNoneButton;
@@ -387,6 +390,7 @@ namespace KeepStyle
         private Vector2 stylePickerPosition;
         private bool hasStylePickerPosition;
         private bool multiSelectEnabled;
+        private bool groupTooltipsEnabled = true;
         private StyleGroupSettings persistentData = new StyleGroupSettings();
         private const string GlobalSettingsFileName = "KeepStyle.json";
         private const string CityDataFileName = "lot-state.json";
@@ -474,11 +478,43 @@ namespace KeepStyle
             return clone;
         }
 
-        private static StyleChoice ToggleGroupChoice(StyleChoice source, string group, bool selectAll)
+        private static StyleChoice SetVisibleGroupChoice(StyleChoice source, string group,
+            List<StyleOption> allGroupStyles, List<StyleOption> visibleStyles, bool selected)
         {
             StyleChoice result = CloneChoice(source);
-            result.selections.RemoveAll(selection => selection.group == group);
-            if (selectAll) result.selections.Add(new StyleSelection { group = group, entireGroup = true });
+            HashSet<string> visibleLabels = new HashSet<string>(
+                (visibleStyles ?? new List<StyleOption>()).ConvertAll(option => option.label), StringComparer.Ordinal);
+            bool entireGroupSelected = ChoiceHasGroup(result, group);
+            if (entireGroupSelected)
+            {
+                if (selected) return result;
+                result.selections.RemoveAll(selection => selection.entireGroup && selection.group == group);
+                foreach (StyleOption option in allGroupStyles ?? new List<StyleOption>())
+                    if (option != null && !visibleLabels.Contains(option.label) &&
+                        !result.selections.Exists(selection => !selection.entireGroup && selection.group == group && selection.label == option.label))
+                        result.selections.Add(new StyleSelection { group = group, label = option.label });
+                return result;
+            }
+
+            result.selections.RemoveAll(selection => !selection.entireGroup && selection.group == group &&
+                visibleLabels.Contains(selection.label));
+            if (selected)
+            {
+                List<StyleOption> members = allGroupStyles ?? new List<StyleOption>();
+                List<StyleOption> visible = visibleStyles ?? new List<StyleOption>();
+                if (visible.Count == members.Count)
+                {
+                    result.selections.RemoveAll(selection => selection.group == group);
+                    result.selections.Add(new StyleSelection { group = group, entireGroup = true });
+                }
+                else
+                {
+                    foreach (StyleOption option in visible)
+                        if (option != null && !result.selections.Exists(selection => !selection.entireGroup &&
+                            selection.group == group && selection.label == option.label))
+                            result.selections.Add(new StyleSelection { group = group, label = option.label });
+                }
+            }
             return result;
         }
 
@@ -751,6 +787,7 @@ namespace KeepStyle
             hasStylePickerPosition = persistentData.hasWindowPosition;
             stylePickerPosition = new Vector2(persistentData.windowPositionX, persistentData.windowPositionY);
             multiSelectEnabled = persistentData.multiSelectEnabled;
+            groupTooltipsEnabled = persistentData.groupTooltipsEnabled;
             LoadConstructionPreferences(persistentData);
         }
 
@@ -772,6 +809,7 @@ namespace KeepStyle
                 persistentData.windowPositionX = stylePickerPosition.x;
                 persistentData.windowPositionY = stylePickerPosition.y;
                 persistentData.multiSelectEnabled = multiSelectEnabled;
+                persistentData.groupTooltipsEnabled = groupTooltipsEnabled;
                 persistentData.constructionTabs = new List<ConstructionTabState>(constructionTabStates.Values);
                 Directory.CreateDirectory(SettingsFolder);
                 File.WriteAllText(Path.Combine(SettingsFolder, GlobalSettingsFileName), JsonConvert.SerializeObject(persistentData, Formatting.Indented));
@@ -1822,6 +1860,7 @@ namespace KeepStyle
                 selectedChoice = selectedChoice,
                 draftChoice = CloneChoice(selectedChoice),
                 multiSelect = persistentData == null ? multiSelectEnabled : persistentData.multiSelectEnabled,
+                groupTooltipsEnabled = groupTooltipsEnabled,
                 commitChoice = commitChoice,
                 paletteIndex = paletteIndex,
                 paletteChanged = paletteChanged,
@@ -1856,6 +1895,32 @@ namespace KeepStyle
                     picker.titleText = label;
                     break;
                 }
+            RectTransform titleBar = window.Find("Title") as RectTransform;
+            Button closeButton = titleBar == null ? null : titleBar.GetComponentInChildren<Button>(true);
+            RectTransform closeRect = closeButton == null ? null : closeButton.transform as RectTransform;
+            if (titleBar != null && closeRect != null)
+            {
+                const float groupTooltipsButtonWidth = 280f;
+                float groupTooltipsX = closeRect.anchoredPosition.x - groupTooltipsButtonWidth - 12f;
+                if (picker.titleText != null)
+                {
+                    RectTransform titleRect = picker.titleText.rectTransform;
+                    titleRect.sizeDelta = new Vector2(Mathf.Max(0f, groupTooltipsX - titleRect.anchoredPosition.x - 16f), titleRect.sizeDelta.y);
+                }
+                picker.groupTooltipsButton = SGModUIResources._.CreateButton(titleBar, "Groups' Tooltips",
+                    groupTooltipsX, -closeRect.anchoredPosition.y, groupTooltipsButtonWidth, closeRect.rect.height, () =>
+                    {
+                        picker.groupTooltipsEnabled = !picker.groupTooltipsEnabled;
+                        groupTooltipsEnabled = picker.groupTooltipsEnabled;
+                        if (persistentData == null) persistentData = new StyleGroupSettings();
+                        persistentData.groupTooltipsEnabled = groupTooltipsEnabled;
+                        SaveKeepStyleJson();
+                        UpdateGroupTooltipsButton(picker);
+                        RebuildStylePicker(picker, scrollSelectedStyle: false);
+                    }, 24f);
+                picker.groupTooltipsButton.name = "Keep Style Group Tooltips";
+                UpdateGroupTooltipsButton(picker);
+            }
             picker.availableWidth = windowWidth - 96;
             if (hasStylePickerPosition && screen != null)
                 window.anchoredPosition = new Vector2(stylePickerPosition.x * screen.rect.width, stylePickerPosition.y * screen.rect.height);
@@ -1933,6 +1998,13 @@ namespace KeepStyle
             if (picker.okButton != null) picker.okButton.gameObject.SetActive(picker.multiSelect);
             if (picker.cancelButton != null) picker.cancelButton.gameObject.SetActive(picker.multiSelect);
             if (picker.randomButton != null) picker.randomButton.interactable = !picker.multiSelect;
+        }
+
+        private static void UpdateGroupTooltipsButton(StylePicker picker)
+        {
+            if (picker?.groupTooltipsButton?.targetGraphic == null) return;
+            picker.groupTooltipsButton.targetGraphic.color = picker.groupTooltipsEnabled
+                ? new Color(1f, .72f, .28f, 1f) : Color.white;
         }
 
         private static string BuildStylePickerTitle(string baseTitle, StyleChoice choice, List<StyleOption> options,
@@ -2713,7 +2785,7 @@ namespace KeepStyle
                     RebuildStylePicker(picker);
                 };
                 CreateGroupHeader(groupRow);
-                if (collapsed)
+                if (collapsed && picker.groupTooltipsEnabled)
                     RegisterStylePickerTooltip(groupRow.gameObject.AddComponent<ToolTipTrigger>(), picker,
                         () => GetVisibleGroupStyles(picker, group), () => true, group);
                 CreateDisclosureButton(groupRow, collapsed, toggleGroup);
@@ -2737,7 +2809,9 @@ namespace KeepStyle
                 {
                     if (picker.multiSelect)
                     {
-                        picker.draftChoice = ToggleGroupChoice(picker.draftChoice, group, !ChoiceHasGroup(picker.draftChoice, group));
+                        List<StyleOption> allGroupStyles = picker.options.FindAll(option => !option.isDefault && option.group == group);
+                        picker.draftChoice = SetVisibleGroupChoice(picker.draftChoice, group, allGroupStyles,
+                            GetVisibleGroupStyles(picker, group), selected: true);
                         RebuildStylePicker(picker);
                     }
                     else
@@ -2757,7 +2831,9 @@ namespace KeepStyle
                 {
                     Button noneGroup = SGModUIResources._.CreateButton(groupRow, "None", 0, 4, 128, 56, () =>
                     {
-                        picker.draftChoice = ToggleGroupChoice(picker.draftChoice, group, false);
+                        List<StyleOption> allGroupStyles = picker.options.FindAll(option => !option.isDefault && option.group == group);
+                        picker.draftChoice = SetVisibleGroupChoice(picker.draftChoice, group, allGroupStyles,
+                            GetVisibleGroupStyles(picker, group), selected: false);
                         RebuildStylePicker(picker);
                     });
                     LayoutElement noneLayout = noneGroup.gameObject.AddComponent<LayoutElement>();
