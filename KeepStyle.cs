@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Text;
@@ -104,6 +105,7 @@ namespace KeepStyle
             public bool hasWindowPosition;
             public float windowPositionX;
             public float windowPositionY;
+            public bool multiSelectEnabled;
             public List<ConstructionTabState> constructionTabs = new List<ConstructionTabState>();
         }
 
@@ -142,9 +144,19 @@ namespace KeepStyle
             public int index = -1;
             public BuildingSets family;
             public EstateType estate;
+            public BuildingHeight height;
             public bool hasEstate;
             public List<EstateType> previewEstates;
             public readonly List<StyleOption> variants = new List<StyleOption>();
+            public readonly List<StyleOption> heightVariants = new List<StyleOption>();
+        }
+
+        [Serializable]
+        private sealed class StyleSelection
+        {
+            public string group;
+            public string label;
+            public bool entireGroup;
         }
 
         [Serializable]
@@ -153,6 +165,7 @@ namespace KeepStyle
             public string id;
             public string group;
             public bool entireGroup;
+            public List<StyleSelection> selections = new List<StyleSelection>();
         }
 
         private const string ChoicePrefix = "keepstyle:choice:";
@@ -177,7 +190,15 @@ namespace KeepStyle
 
         private static string EncodeChoice(string id, string group, bool entireGroup)
         {
-            return ChoicePrefix + JsonUtility.ToJson(new StyleChoice { id = id, group = NormalizeStyleGroup(group), entireGroup = entireGroup });
+            StyleChoice choice = new StyleChoice { id = id, group = NormalizeStyleGroup(group), entireGroup = entireGroup };
+            if (entireGroup)
+                choice.selections.Add(new StyleSelection { group = choice.group, entireGroup = true });
+            else
+            {
+                StyleOption display = FindStyleDisplay(id);
+                choice.selections.Add(new StyleSelection { group = choice.group ?? display?.group, label = display?.label ?? StyleItemLabel(id) });
+            }
+            return ChoicePrefix + JsonConvert.SerializeObject(choice);
         }
 
         private static StyleChoice DecodeChoice(string value)
@@ -186,8 +207,23 @@ namespace KeepStyle
             if (!value.StartsWith(ChoicePrefix, StringComparison.Ordinal)) return new StyleChoice { id = value };
             try
             {
-                StyleChoice choice = JsonUtility.FromJson<StyleChoice>(value.Substring(ChoicePrefix.Length));
-                if (choice != null) choice.group = NormalizeStyleGroup(choice.group);
+                StyleChoice choice = JsonConvert.DeserializeObject<StyleChoice>(value.Substring(ChoicePrefix.Length));
+                if (choice == null) return null;
+                choice.group = NormalizeStyleGroup(choice.group);
+                if (choice.selections == null) choice.selections = new List<StyleSelection>();
+                if (choice.selections.Count == 0 && choice.entireGroup && !string.IsNullOrEmpty(choice.group))
+                    choice.selections.Add(new StyleSelection { group = choice.group, entireGroup = true });
+                else if (choice.selections.Count == 0 && !string.IsNullOrEmpty(choice.id))
+                {
+                    StyleOption display = FindStyleDisplay(choice.id);
+                    choice.selections.Add(new StyleSelection
+                    {
+                        group = NormalizeStyleGroup(choice.group ?? display?.group),
+                        label = display?.label ?? StyleItemLabel(choice.id)
+                    });
+                }
+                foreach (StyleSelection selection in choice.selections)
+                    if (selection != null) selection.group = NormalizeStyleGroup(selection.group);
                 return choice;
             }
             catch (Exception) { return null; }
@@ -201,6 +237,15 @@ namespace KeepStyle
             public List<StyleOption> options;
             public Action<StyleOption> select;
             public StyleChoice selectedChoice;
+            public StyleChoice draftChoice;
+            public bool multiSelect;
+            public Button multiSelectButton;
+            public Button defaultButton;
+            public Button selectAllButton;
+            public Button selectNoneButton;
+            public Button okButton;
+            public Button cancelButton;
+            public Action<StyleChoice> commitChoice;
             public float availableWidth;
             public int paletteIndex;
             public TMP_Dropdown paletteDropdown;
@@ -211,11 +256,16 @@ namespace KeepStyle
             public Action<int, int, bool> colorsChanged;
             public Action randomGroup;
             public bool showRandom;
-            public EstateType previewEstate;
+            public EstateType? incomeFilter;
             public EstateType selectionEstate;
+            public BuildingHeight selectionHeight;
+            public BuildingHeight? heightFilter;
             public List<EstateType> previewEstates;
             public Button randomButton;
+            public string baseTitle;
+            public TMP_Text titleText;
             public readonly Dictionary<EstateType, Button> estateButtons = new Dictionary<EstateType, Button>();
+            public readonly Dictionary<BuildingHeight, Button> heightButtons = new Dictionary<BuildingHeight, Button>();
             public readonly List<ToolTipTrigger> tooltipTriggers = new List<ToolTipTrigger>();
             public RectTransform primaryHandle;
             public RectTransform secondaryHandle;
@@ -237,6 +287,7 @@ namespace KeepStyle
             public RectTransform panel;
             public RectTransform content;
             public string key;
+            public ToolTipTrigger owner;
             public bool nativeTextEnabled;
             public bool nativeBackgroundEnabled;
             public bool nativeStateCaptured;
@@ -299,6 +350,7 @@ namespace KeepStyle
         private readonly Dictionary<Census, List<StyleOption>> censusTooltipStyles = new Dictionary<Census, List<StyleOption>>();
         private readonly Dictionary<ToolTipTrigger, Func<List<StyleOption>>> styleTooltipOptions = new Dictionary<ToolTipTrigger, Func<List<StyleOption>>>();
         private readonly Dictionary<ToolTipTrigger, Func<bool>> styleTooltipGroupSelection = new Dictionary<ToolTipTrigger, Func<bool>>();
+        private readonly HashSet<ToolTipTrigger> styleTooltipAllVariants = new HashSet<ToolTipTrigger>();
         private readonly Dictionary<ToolTipTrigger, Func<TooltipPaletteState>> styleTooltipPalettes = new Dictionary<ToolTipTrigger, Func<TooltipPaletteState>>();
         private readonly Dictionary<ToolTip, StyleTooltipPreview> styleTooltipImages = new Dictionary<ToolTip, StyleTooltipPreview>();
         private static readonly MethodInfo TooltipReposition = AccessTools.Method(typeof(ToolTip), "SetFixedPosition");
@@ -306,6 +358,7 @@ namespace KeepStyle
         private static readonly FieldInfo CensusColorSliderB = AccessTools.Field(typeof(Census), "sliderColorB");
         private readonly Dictionary<LotUnit, int> appliedConstructionRevisions = new Dictionary<LotUnit, int>();
         private readonly HashSet<int> redesigningLots = new HashSet<int>();
+        private readonly HashSet<int> committingStyleChoices = new HashSet<int>();
         private readonly Dictionary<string, Sprite> stylePreviewCache = new Dictionary<string, Sprite>();
         private readonly Dictionary<string, List<Action<Sprite>>> stylePreviewCallbacks = new Dictionary<string, List<Action<Sprite>>>();
         private readonly Queue<StylePreviewRequest> stylePreviewQueue = new Queue<StylePreviewRequest>();
@@ -314,6 +367,7 @@ namespace KeepStyle
         private static Sprite collapsedGroupArrow;
         private static Sprite expandedGroupArrow;
         private static Sprite solidTooltipSprite;
+        private static readonly Dictionary<BuildingHeight, Sprite> heightFilterIcons = new Dictionary<BuildingHeight, Sprite>();
         private static readonly FieldInfo DropdownPopupField = AccessTools.Field(typeof(TMP_Dropdown), "m_Dropdown");
         private int constructionRevision;
         private StylePicker stylePicker;
@@ -328,20 +382,21 @@ namespace KeepStyle
         private static int contextIndustryFlags;
         private static readonly Dictionary<string, StyleOption> styleDisplayCache = new Dictionary<string, StyleOption>();
         private static readonly Dictionary<string, List<StyleOption>> styleVariantOptionsCache = new Dictionary<string, List<StyleOption>>(StringComparer.Ordinal);
-        private static readonly HashSet<string> loggedIncomeModelComparisons = new HashSet<string>(StringComparer.Ordinal);
+        private static BuildingSets[] cachedStyleFamilies;
+        private static HashSet<string> cachedExactFamilyKeys = new HashSet<string>(StringComparer.Ordinal);
         private Vector2 stylePickerPosition;
         private bool hasStylePickerPosition;
+        private bool multiSelectEnabled;
         private StyleGroupSettings persistentData = new StyleGroupSettings();
         private const string GlobalSettingsFileName = "KeepStyle.json";
         private const string CityDataFileName = "lot-state.json";
-        private const string PreviewCacheVersion = "preview-v21";
+        private const string PreviewCacheVersion = "preview-v22";
         private static readonly FieldInfo PreviewScratchLotField = AccessTools.Field(typeof(SGModBuildingCategory), "scratchLot");
         private static readonly FieldInfo PreviewStageObjectField = AccessTools.Field(typeof(UIPreviewGenerator), "stageObject");
 
         public override void OnLoad()
         {
             Instance = this;
-            BeginIncomeModelDiagnosticSession();
             LotDoorAccessPatch.BeginLogSession();
             LotDoorAccessPatch.WriteLog("session-start module=" + typeof(KeepStyleMod).Assembly.ManifestModule.ModuleVersionId +
                 " diagnostics=" + LotDoorAccessPatch.LoggingEnabledForDiagnostics);
@@ -352,17 +407,6 @@ namespace KeepStyle
             Harmony.PatchAll(typeof(KeepStyleMod).Assembly);
             SGModAPI.LotBuilt += OnLotBuilt;
             SGModAPI.LotRemoved += OnLotRemoved;
-        }
-
-        private void BeginIncomeModelDiagnosticSession()
-        {
-            loggedIncomeModelComparisons.Clear();
-            try
-            {
-                Directory.CreateDirectory(SettingsFolder);
-                File.WriteAllText(Path.Combine(SettingsFolder, "KeepStyle.log"), string.Empty);
-            }
-            catch (Exception) { }
         }
 
         private void CleanupOldPreviewCache()
@@ -387,6 +431,127 @@ namespace KeepStyle
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
+        }
+
+        private static List<StyleSelection> ChoiceSelections(StyleChoice choice)
+        {
+            if (choice == null) return new List<StyleSelection>();
+            if (choice.selections != null && choice.selections.Count > 0) return choice.selections;
+            if (choice.entireGroup && !string.IsNullOrEmpty(choice.group))
+                return new List<StyleSelection> { new StyleSelection { group = NormalizeStyleGroup(choice.group), entireGroup = true } };
+            if (!string.IsNullOrEmpty(choice.id))
+            {
+                StyleOption display = FindStyleDisplay(choice.id);
+                return new List<StyleSelection> { new StyleSelection { group = NormalizeStyleGroup(choice.group ?? display?.group), label = display?.label ?? StyleItemLabel(choice.id) } };
+            }
+            return new List<StyleSelection>();
+        }
+
+        private static string EncodeChoice(StyleChoice choice)
+        {
+            List<StyleSelection> selections = ChoiceSelections(choice);
+            if (selections.Count == 0) return null;
+            choice.selections = selections;
+            return ChoicePrefix + JsonConvert.SerializeObject(choice);
+        }
+
+        private static bool ChoiceHasGroup(StyleChoice choice, string group)
+        {
+            return ChoiceSelections(choice).Exists(selection => selection.entireGroup && string.Equals(selection.group, group, StringComparison.Ordinal));
+        }
+
+        private static bool ChoiceHasStyle(StyleChoice choice, string group, string label)
+        {
+            return ChoiceHasGroup(choice, group) || ChoiceSelections(choice).Exists(selection => !selection.entireGroup &&
+                string.Equals(selection.group, group, StringComparison.Ordinal) && string.Equals(selection.label, label, StringComparison.Ordinal));
+        }
+
+        private static StyleChoice CloneChoice(StyleChoice choice)
+        {
+            StyleChoice clone = new StyleChoice();
+            foreach (StyleSelection selection in ChoiceSelections(choice))
+                clone.selections.Add(new StyleSelection { group = selection.group, label = selection.label, entireGroup = selection.entireGroup });
+            return clone;
+        }
+
+        private static StyleChoice ToggleGroupChoice(StyleChoice source, string group, bool selectAll)
+        {
+            StyleChoice result = CloneChoice(source);
+            result.selections.RemoveAll(selection => selection.group == group);
+            if (selectAll) result.selections.Add(new StyleSelection { group = group, entireGroup = true });
+            return result;
+        }
+
+        private static StyleChoice ToggleStyleChoice(StyleChoice source, StyleOption option, List<StyleOption> options)
+        {
+            StyleChoice result = CloneChoice(source);
+            bool wasSelected = ChoiceHasStyle(result, option.group, option.label);
+            if (ChoiceHasGroup(result, option.group))
+            {
+                result.selections.RemoveAll(selection => selection.entireGroup && selection.group == option.group);
+                foreach (StyleOption sibling in options)
+                    if (!sibling.isDefault && sibling.group == option.group && sibling.label != option.label &&
+                        !result.selections.Exists(selection => !selection.entireGroup && selection.group == sibling.group && selection.label == sibling.label))
+                        result.selections.Add(new StyleSelection { group = sibling.group, label = sibling.label });
+            }
+            bool exists = result.selections.Exists(selection => !selection.entireGroup && selection.group == option.group && selection.label == option.label);
+            if (wasSelected || exists)
+                result.selections.RemoveAll(selection => !selection.entireGroup && selection.group == option.group && selection.label == option.label);
+            else
+                result.selections.Add(new StyleSelection { group = option.group, label = option.label });
+            return result;
+        }
+
+        private static List<StyleOption> ResolveChoiceOptions(StyleChoice choice, List<StyleOption> options, LotUnit lot)
+        {
+            List<StyleOption> result = new List<StyleOption>();
+            if (options == null) return result;
+            foreach (StyleOption option in options)
+            {
+                if (option == null || option.isDefault || !ChoiceHasStyle(choice, option.group, option.label)) continue;
+                StyleOption variant = lot == null ? option : GetStyleVariant(option, lot.estate, GetLotBuildingHeight(lot));
+                if (variant != null) result.Add(variant);
+            }
+            return result;
+        }
+
+        private static string FormatChoice(StyleChoice choice, List<StyleOption> options, bool abbreviate)
+        {
+            List<StyleSelection> selections = ChoiceSelections(choice);
+            if (selections.Count == 0) return "Default";
+            bool shorten = abbreviate && selections.Count > 1;
+            Func<string, string> display = value => shorten && value != null && value.Length > 3 ? value.Substring(0, 3) : value;
+            List<string> groupOrder = new List<string>();
+            if (options != null)
+                foreach (StyleOption option in options)
+                    if (option != null && !option.isDefault && ChoiceHasStyle(choice, option.group, option.label) && !groupOrder.Contains(option.group))
+                        groupOrder.Add(option.group);
+            foreach (StyleSelection selection in selections)
+                if (!groupOrder.Contains(selection.group)) groupOrder.Add(selection.group);
+            List<string> parts = new List<string>();
+            foreach (string group in groupOrder)
+            {
+                if (ChoiceHasGroup(choice, group))
+                {
+                    parts.Add(display(NormalStyleName(group)));
+                    continue;
+                }
+                List<string> labels = new List<string>();
+                if (options != null)
+                    foreach (StyleOption option in options)
+                        if (option != null && !option.isDefault && option.group == group && ChoiceHasStyle(choice, group, option.label) && !labels.Contains(option.label))
+                            labels.Add(option.label);
+                foreach (StyleSelection selection in selections)
+                    if (!selection.entireGroup && selection.group == group && !labels.Contains(selection.label)) labels.Add(selection.label);
+                List<string> shown = labels.ConvertAll(label => display(StyleItemLabel(label)));
+                if (shown.Count > 0) parts.Add(display(NormalStyleName(group)) + " [" + string.Join(", ", shown) + "]");
+            }
+            return parts.Count == 0 ? "Default" : string.Join(", ", parts);
+        }
+
+        private static List<StyleOption> ChoiceTooltipOptions(StyleChoice choice, List<StyleOption> options)
+        {
+            return ResolveChoiceOptions(choice, options, null);
         }
 
         public override void OnSettingsUI(SGModSettingsUI ui)
@@ -438,6 +603,7 @@ namespace KeepStyle
             censusTooltipStyles.Clear();
             styleTooltipOptions.Clear();
             styleTooltipGroupSelection.Clear();
+            styleTooltipAllVariants.Clear();
             styleTooltipPalettes.Clear();
             styleTooltipImages.Clear();
             appliedConstructionRevisions.Clear();
@@ -584,7 +750,16 @@ namespace KeepStyle
             LoadGroupStates(persistentData.groups, collapsedStyleGroups);
             hasStylePickerPosition = persistentData.hasWindowPosition;
             stylePickerPosition = new Vector2(persistentData.windowPositionX, persistentData.windowPositionY);
+            multiSelectEnabled = persistentData.multiSelectEnabled;
             LoadConstructionPreferences(persistentData);
+        }
+
+        private void SetMultiSelectEnabled(bool enabled)
+        {
+            multiSelectEnabled = enabled;
+            if (persistentData == null) persistentData = new StyleGroupSettings();
+            persistentData.multiSelectEnabled = enabled;
+            SaveKeepStyleJson();
         }
 
         private void SaveKeepStyleJson()
@@ -596,6 +771,7 @@ namespace KeepStyle
                 persistentData.hasWindowPosition = hasStylePickerPosition;
                 persistentData.windowPositionX = stylePickerPosition.x;
                 persistentData.windowPositionY = stylePickerPosition.y;
+                persistentData.multiSelectEnabled = multiSelectEnabled;
                 persistentData.constructionTabs = new List<ConstructionTabState>(constructionTabStates.Values);
                 Directory.CreateDirectory(SettingsFolder);
                 File.WriteAllText(Path.Combine(SettingsFolder, GlobalSettingsFileName), JsonConvert.SerializeObject(persistentData, Formatting.Indented));
@@ -606,6 +782,7 @@ namespace KeepStyle
         private void LoadCityData(SaveData state)
         {
             keepStyles.Clear(); pendingStyles.Clear(); lotPalettes.Clear(); lotColorChoices.Clear(); lotContexts.Clear();
+            committingStyleChoices.Clear();
             LoadRules(state.keepStyles, keepStyles);
             LoadRules(state.pendingStyles, pendingStyles);
             LoadPaletteRules(state.lotPalettes, lotPalettes);
@@ -1109,6 +1286,12 @@ namespace KeepStyle
         public void RefreshConstructionUI(LotDesigner designer, LotUnit lot)
         {
             if (!constructionUIs.TryGetValue(designer, out ConstructionUi ui)) return;
+            if (IsParkConstruction(designer))
+            {
+                if (ui.button != null) ui.button.gameObject.SetActive(false);
+                return;
+            }
+            if (ui.button != null && !ui.button.gameObject.activeSelf) ui.button.gameObject.SetActive(true);
             if (designer.colorDropdown != null)
                 SyncConstructionPalette(designer, GetConstructionPalette(designer, designer.colorDropdown.value));
             lot = GetConstructionStyleSource(designer, lot);
@@ -1148,37 +1331,15 @@ namespace KeepStyle
                 ui.decodedChoice = DecodeChoice(selectedStyleId);
             }
             StyleChoice selectedChoice = ui.decodedChoice;
-            int selectedStyle = selectedChoice == null ? -1 : ui.ids.IndexOf(selectedChoice.id);
-            List<StyleOption> tooltipStyles = new List<StyleOption>();
-            if (selectedChoice != null && selectedChoice.entireGroup)
-            {
-                if (ui.allOptions != null)
-                    tooltipStyles.AddRange(ui.allOptions.FindAll(option =>
-                        string.Equals(option.group, selectedChoice.group, StringComparison.Ordinal)));
-            }
-            else if (selectedStyle >= 0)
-            {
-                StyleOption option = ui.allOptions?.Find(candidate => candidate.id == ui.ids[selectedStyle]);
-                if (option != null) tooltipStyles.Add(option);
-            }
-            else if (selectedChoice != null)
-            {
-                StyleOption saved = FindStyleDisplay(selectedChoice.id);
-                if (saved != null) tooltipStyles.Add(saved);
-            }
-            string caption = selectedChoice != null && selectedChoice.entireGroup ? NormalStyleName(selectedChoice.group) :
-                selectedStyle >= 0 ? StyleItemLabel(ui.labels[selectedStyle]) :
-                selectedChoice != null ? StyleItemLabel(tooltipStyles.Count > 0 ? tooltipStyles[0].label : selectedChoice.id) : "Default";
+            List<StyleOption> tooltipStyles = ChoiceTooltipOptions(selectedChoice, ui.allOptions);
+            ui.tooltipStyles = tooltipStyles;
+            string caption = FormatChoice(selectedChoice, ui.allOptions, true);
             SetButtonText(ui.button, caption);
             if (ui.tooltip == null || ui.tooltipFamily != family || !string.Equals(ui.tooltipChoice, selectedStyleId, StringComparison.Ordinal))
             {
                 ui.tooltipFamily = family;
                 ui.tooltipChoice = selectedStyleId;
-                ui.tooltipStyles = tooltipStyles;
-                ui.tooltip = selectedChoice == null ? "Default" : selectedChoice.entireGroup
-                    ? NormalStyleName(selectedChoice.group)
-                    : tooltipStyles.Count == 0 ? NormalStyleName(selectedChoice.id)
-                    : FormatStyleTooltip(tooltipStyles[0].label, tooltipStyles[0].group);
+                ui.tooltip = FormatChoice(selectedChoice, ui.allOptions, false);
             }
         }
 
@@ -1187,10 +1348,14 @@ namespace KeepStyle
             if (designer == null || SGModUIResources._ == null) return;
             if (constructionUIs.ContainsKey(designer))
             {
+                if (constructionUIs[designer].button != null)
+                    constructionUIs[designer].button.gameObject.SetActive(!IsParkConstruction(designer));
+                if (IsParkConstruction(designer)) return;
                 if (designer.colorDropdown != null)
                     SyncConstructionPalette(designer, GetConstructionPalette(designer, designer.colorDropdown.value));
                 return;
             }
+            if (IsParkConstruction(designer)) return;
             RectTransform target = designer.colorDropdown == null
                 ? designer.paletteCaption as RectTransform
                 : designer.colorDropdown.transform as RectTransform;
@@ -1206,12 +1371,22 @@ namespace KeepStyle
             ui.button = SGModUIResources._.CreateButton(parent, "Default", 0, 0, target.rect.width, rowHeight, () => OpenConstructionStylePicker(designer));
             ui.button.name = "Keep Style Button";
             SetButtonText(ui.button, "Default");
-            ToolTipTrigger constructionTooltip = ui.button.gameObject.AddComponent<ToolTipTrigger>();
+            Graphic constructionHitGraphic = PrepareConstructionStyleHitTarget(ui.button);
+            if (constructionHitGraphic == null) constructionHitGraphic = ui.button.GetComponentInChildren<Graphic>(true);
+            if (constructionHitGraphic == null) return;
+            ToolTipTrigger constructionTooltip = constructionHitGraphic.gameObject.AddComponent<ToolTipTrigger>();
             constructionTooltip.tooltipID = -2;
             constructionTooltip.targetRect = ui.button.GetComponent<RectTransform>();
             constructionTooltip.detail = () => ui.tooltip ?? "Default";
-            styleTooltipOptions[constructionTooltip] = () => ui.tooltipStyles;
-            styleTooltipGroupSelection[constructionTooltip] = () => ui.decodedChoice != null && ui.decodedChoice.entireGroup;
+            styleTooltipOptions[constructionTooltip] = () =>
+            {
+                StyleChoice choice = DecodeChoice(GetConstructionStyle(designer.selectedRCI));
+                List<StyleOption> available = ui.allOptions ?? new List<StyleOption>();
+                return ChoiceTooltipOptions(choice, available);
+            };
+            styleTooltipGroupSelection[constructionTooltip] = () =>
+                ChoiceSelections(DecodeChoice(GetConstructionStyle(designer.selectedRCI))).Exists(selection => selection.entireGroup);
+            styleTooltipAllVariants.Add(constructionTooltip);
             styleTooltipPalettes[constructionTooltip] = () => new TooltipPaletteState
             {
                 paletteIndex = designer.colorDropdown == null ? GetConstructionPalette(designer, 0) : designer.colorDropdown.value,
@@ -1227,6 +1402,29 @@ namespace KeepStyle
             if (designer.colorDropdown != null)
                 SyncConstructionPalette(designer, GetConstructionPalette(designer, designer.colorDropdown.value));
             UpdateConstructionLayout(designer, ui);
+        }
+
+        private static Graphic PrepareConstructionStyleHitTarget(Button button)
+        {
+            if (button == null) return null;
+            Graphic hitGraphic = button.targetGraphic;
+            if (hitGraphic == null) hitGraphic = button.GetComponent<Image>();
+            if (hitGraphic == null) hitGraphic = button.gameObject.AddComponent<Image>();
+            if (hitGraphic != null)
+            {
+                hitGraphic.raycastTarget = true;
+                button.targetGraphic = hitGraphic;
+            }
+            foreach (TMP_Text text in button.GetComponentsInChildren<TMP_Text>(true))
+                text.raycastTarget = false;
+            button.transform.SetAsLastSibling();
+            return hitGraphic;
+        }
+
+        private static bool IsParkConstruction(LotDesigner designer)
+        {
+            return designer != null && (LotTool._ != null && LotTool._.park ||
+                designer.selectedRCI == RCI.S && designer.selectedService == ServiceType.Park);
         }
 
         private static void RemoveStaleConstructionArtifacts(RectTransform parent, RectTransform target)
@@ -1425,7 +1623,7 @@ namespace KeepStyle
             SetConstructionPalette(designer, selectedPalette);
             SyncConstructionPalette(designer, selectedPalette);
             RememberConstructionTab(designer, selectedPalette, selectedColors);
-            OpenStylePicker("Building style", options, option =>
+            OpenStylePicker("Building Styles", options, option =>
             {
                 SetConstructionPalette(designer, selectedPalette);
                 SyncConstructionPalette(designer, selectedPalette);
@@ -1438,7 +1636,15 @@ namespace KeepStyle
                 SyncConstructionPalette(designer, palette);
             }, primaryColor: selectedColors.primary, secondaryColor: selectedColors.secondary,
                 colorsChanged: (primary, secondary, apply) => SetConstructionColors(designer, primary, secondary),
-                previewEstates: previewEstates, selectedEstate: selectedEstate);
+                previewEstates: previewEstates, selectedEstate: selectedEstate,
+                selectedHeight: sourceLot == null ? BuildingHeight.Any : GetLotBuildingHeight(sourceLot),
+                commitChoice: choice =>
+                {
+                    SetConstructionPalette(designer, selectedPalette);
+                    SyncConstructionPalette(designer, selectedPalette);
+                    SetConstructionStyle(designer.selectedRCI, EncodeChoice(choice));
+                    RefreshConstructionUI(designer, null);
+                });
         }
 
         private void OpenCensusStylePicker(Census census)
@@ -1447,11 +1653,14 @@ namespace KeepStyle
             if (lot == null || !TryGetStyleOptions(lot, out List<StyleOption> options)) return;
             List<EstateType> previewEstates = GetStylePreviewEstates(lot);
             options = BuildStyleOptionsWithVariants(lot, options, previewEstates);
+            if (!options.Exists(option => option.isDefault))
+                options.Insert(0, new StyleOption { label = "Default", group = "Default", isDefault = true });
 
             Dictionary<string, string> idsByDisplayKey = new Dictionary<string, string>();
             Dictionary<string, int> indexesByDisplayKey = new Dictionary<string, int>();
             foreach (StyleOption style in options)
             {
+                if (style.isDefault) continue;
                 string key = StyleDisplayKey(style.group, style.label);
                 idsByDisplayKey[key] = style.id;
                 indexesByDisplayKey[key] = style.index;
@@ -1470,14 +1679,25 @@ namespace KeepStyle
             SetLotColors(lot, displayedColors.primary, displayedColors.secondary);
             SaveKeepStyleJson();
             StyleChoice openingChoice = DecodeChoice(currentChoice);
-            OpenStylePicker("Lot style", options, option =>
+            OpenStylePicker("Lot Styles", options, option =>
             {
+                if (option.isDefault)
+                {
+                    keepStyles.Remove(lot.data.lotIndex);
+                    SaveKeepStyleJson();
+                    RefreshCensusUI(census);
+                    return;
+                }
                 StyleOption selected = option;
                 if (option.entireGroup)
                 {
                     List<StyleOption> groupStyles = new List<StyleOption>();
                     foreach (StyleOption candidate in options)
-                        if (candidate.group == option.group && candidate.index >= 0) groupStyles.Add(candidate);
+                    {
+                        if (candidate.group != option.group || candidate.index < 0) continue;
+                        StyleOption applicable = GetStyleVariant(candidate, lot.estate, GetLotBuildingHeight(lot));
+                        if (applicable != null) groupStyles.Add(applicable);
+                    }
                     if (groupStyles.Count == 0) return;
                     if (TryGetCurrentStyleId(lot, out string currentStyleId))
                     {
@@ -1522,23 +1742,64 @@ namespace KeepStyle
                     if (apply) ApplyCensusColorChoice(census, selectedPalette, primary, secondary);
                 }, showRandom: true, randomGroup: () =>
                 {
-                    if (openingChoice == null || !openingChoice.entireGroup) return;
-                    List<StyleOption> groupStyles = new List<StyleOption>();
-                    foreach (StyleOption candidate in options)
-                        if (candidate.group == openingChoice.group && candidate.index >= 0) groupStyles.Add(candidate);
-                    if (groupStyles.Count == 0 || lot.data.set == null || lot.data.set.Length == 0) return;
-                    StyleOption randomStyle = groupStyles[UnityEngine.Random.Range(0, groupStyles.Count)];
-                    string key = StyleDisplayKey(randomStyle.group, randomStyle.label);
-                    if (!idsByDisplayKey.TryGetValue(key, out string id) || !indexesByDisplayKey.TryGetValue(key, out int index)) return;
-                    BuildingSets family = Assets._.GetBuildingSets(lot);
-                    if (index < 0 || index >= family.lod0Sets.Length || SGModBuilding.GetID(family, index) != id) return;
-                    lot.data.set[0] = (byte)index;
-                    lot.data.buildingSetID = id;
-                    keepStyles[lot.data.lotIndex] = EncodeChoice(id, openingChoice.group, true);
+                    if (lot.data.set == null || lot.data.set.Length == 0) return;
+                    List<StyleSelection> selections = ChoiceSelections(openingChoice);
+                    bool preserveGroup = selections.Count == 1 && selections[0].entireGroup;
+                    List<StyleOption> candidates = preserveGroup
+                        ? ResolveChoiceOptions(openingChoice, options, lot)
+                        : GetDefaultStyleOptions(options, lot);
+                    if (candidates.Count == 0) candidates = GetDefaultStyleOptions(options, lot);
+                    if (candidates.Count == 0) return;
+                    StyleOption randomStyle = candidates[UnityEngine.Random.Range(0, candidates.Count)];
+                    if (!TryApplyStyle(lot, randomStyle.id)) return;
+                    keepStyles[lot.data.lotIndex] = preserveGroup
+                        ? EncodeChoice(openingChoice)
+                        : EncodeChoice(randomStyle.id, randomStyle.group, false);
                     World._.StartCoroutine(census.RebuildBuildingMesh(lot));
                     SaveKeepStyleJson();
                     RefreshCensusUI(census);
-                }, previewEstates: previewEstates, selectedEstate: lot.estate);
+                }, previewEstates: previewEstates, selectedEstate: lot.estate,
+                selectedHeight: GetLotBuildingHeight(lot),
+                commitChoice: choice => CommitCensusStyleChoice(census, lot, options, choice, selectedPalette));
+        }
+
+        private void CommitCensusStyleChoice(Census census, LotUnit lot, List<StyleOption> options, StyleChoice choice, int palette)
+        {
+            if (census == null || lot == null || lot.data.set == null || lot.data.set.Length == 0) return;
+            List<StyleOption> candidates = ResolveChoiceOptions(choice, options, lot);
+            if (candidates.Count == 0) candidates = GetDefaultStyleOptions(options, lot);
+            if (candidates.Count == 0) return;
+
+            StyleOption selected = candidates[UnityEngine.Random.Range(0, candidates.Count)];
+            int lotIndex = lot.data.lotIndex;
+            bool hadPreviousChoice = keepStyles.TryGetValue(lotIndex, out string previousChoice);
+            string encodedChoice = EncodeChoice(choice);
+            committingStyleChoices.Add(lotIndex);
+            if (string.IsNullOrEmpty(encodedChoice)) keepStyles.Remove(lotIndex);
+            else keepStyles[lotIndex] = encodedChoice;
+            if (!TryApplyStyle(lot, selected.id))
+            {
+                committingStyleChoices.Remove(lotIndex);
+                if (hadPreviousChoice) keepStyles[lotIndex] = previousChoice;
+                else keepStyles.Remove(lotIndex);
+                return;
+            }
+            SetLotPalette(lot, palette);
+            SaveKeepStyleJson();
+            RefreshCensusUI(census);
+            World._.StartCoroutine(RebuildCensusStylePreservingChoice(census, lot, lotIndex));
+        }
+
+        private System.Collections.IEnumerator RebuildCensusStylePreservingChoice(Census census, LotUnit lot, int lotIndex)
+        {
+            try
+            {
+                yield return census.RebuildBuildingMesh(lot);
+            }
+            finally
+            {
+                committingStyleChoices.Remove(lotIndex);
+            }
         }
 
         private static string StyleDisplayKey(string group, string styleName)
@@ -1549,7 +1810,8 @@ namespace KeepStyle
         private void OpenStylePicker(string title, List<StyleOption> options, Action<StyleOption> select, StyleChoice selectedChoice = null,
             int paletteIndex = 0, Action<int> paletteChanged = null, int primaryColor = -1, int secondaryColor = -1,
             Action<int, int, bool> colorsChanged = null, bool showRandom = false, Action randomGroup = null,
-            List<EstateType> previewEstates = null, EstateType? selectedEstate = null)
+            List<EstateType> previewEstates = null, EstateType? selectedEstate = null,
+            BuildingHeight? selectedHeight = null, Action<StyleChoice> commitChoice = null)
         {
             CloseStylePicker();
 
@@ -1558,6 +1820,9 @@ namespace KeepStyle
                 options = options,
                 select = select,
                 selectedChoice = selectedChoice,
+                draftChoice = CloneChoice(selectedChoice),
+                multiSelect = persistentData == null ? multiSelectEnabled : persistentData.multiSelectEnabled,
+                commitChoice = commitChoice,
                 paletteIndex = paletteIndex,
                 paletteChanged = paletteChanged,
                 primaryColor = primaryColor,
@@ -1566,21 +1831,31 @@ namespace KeepStyle
                 showRandom = showRandom,
                 randomGroup = randomGroup,
                 previewEstates = previewEstates ?? new List<EstateType>(),
-                previewEstate = selectedEstate ?? (previewEstates != null && previewEstates.Count > 0 ? previewEstates[0] : default),
-                selectionEstate = selectedEstate ?? default
+                incomeFilter = null,
+                selectionEstate = selectedEstate ?? default,
+                selectionHeight = selectedHeight ?? BuildingHeight.Any
             };
             RectTransform screen = SGModUIResources._.parent;
             float windowWidth = screen == null || screen.rect.width < 1200 ? 1800 : Mathf.Min(1800, screen.rect.width - 96);
             float windowHeight = screen == null || screen.rect.height < 1200 ? 2160 : screen.rect.height;
             RectTransform content;
+            picker.baseTitle = title;
+            string initialTitle = BuildStylePickerTitle(title, PickerChoice(picker), options, picker.previewEstates, picker.selectionEstate);
             RectTransform window = null;
-            window = SGModUIResources._.CreateWindow(title, windowWidth, windowHeight, out content, () =>
+            window = SGModUIResources._.CreateWindow(initialTitle, windowWidth, windowHeight, out content, () =>
             {
                 if (window != null) CaptureStylePickerPosition(window);
                 UnregisterStylePickerTooltips(picker);
                 if (ReferenceEquals(stylePicker, picker)) stylePicker = null;
             });
             picker.window = window.gameObject;
+            foreach (TMP_Text label in window.GetComponentsInChildren<TMP_Text>(true))
+                if (string.Equals(label.text, initialTitle, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(label.text, title, StringComparison.OrdinalIgnoreCase))
+                {
+                    picker.titleText = label;
+                    break;
+                }
             picker.availableWidth = windowWidth - 96;
             if (hasStylePickerPosition && screen != null)
                 window.anchoredPosition = new Vector2(stylePickerPosition.x * screen.rect.width, stylePickerPosition.y * screen.rect.height);
@@ -1598,50 +1873,143 @@ namespace KeepStyle
                 }
                 picker.collapsed[option.group] = collapsed;
             }
-            StyleOption selectedOption = selectedChoice == null || string.IsNullOrEmpty(selectedChoice.id)
-                ? null : options.Find(option => option.id == selectedChoice.id);
-            string selectedGroupForOpen = selectedChoice == null ? null : selectedChoice.group ?? selectedOption?.group;
-            if (!string.IsNullOrEmpty(selectedGroupForOpen))
-            {
-                string selectedGroup = NormalizeStyleGroup(selectedGroupForOpen);
-                if (picker.collapsed.ContainsKey(selectedGroup) && picker.collapsed[selectedGroup])
-                {
-                    picker.collapsed[selectedGroup] = false;
-                    collapsedStyleGroups[selectedGroup] = false;
-                    addedGroupDefaults = true;
-                }
-            }
             if (addedGroupDefaults) SaveKeepStyleJson();
             bool hasDefault = options.Exists(option => option.isDefault);
-            float toolbarOffset = 0;
             if (hasDefault)
             {
-                SGModUIResources._.CreateButton(content, "Default", 0, 0, 260, 64, () =>
+                picker.defaultButton = SGModUIResources._.CreateButton(content, "Default", 0, 0, 260, 64, () =>
                 {
                     picker.select?.Invoke(new StyleOption { label = "Default", group = "Default", isDefault = true });
                     CloseStylePicker();
                 });
-                toolbarOffset = 280;
+                picker.defaultButton.name = "Keep Style Default";
             }
-            Button collapseAll = SGModUIResources._.CreateButton(content, "Collapse all", toolbarOffset, 0, 300, 64, () => SetAllStyleGroups(picker, true));
-            Button expandAll = SGModUIResources._.CreateButton(content, "Expand all", toolbarOffset + 320, 0, 300, 64, () => SetAllStyleGroups(picker, false));
+            picker.selectAllButton = SGModUIResources._.CreateButton(content, "All", 0, 0, 124, 64, () => SetAllStyleChoices(picker, true));
+            picker.selectNoneButton = SGModUIResources._.CreateButton(content, "None", 136, 0, 124, 64, () => SetAllStyleChoices(picker, false));
+            picker.selectAllButton.name = "Keep Style Select All";
+            picker.selectNoneButton.name = "Keep Style Select None";
+            Button collapseAll = SGModUIResources._.CreateButton(content, "Collapse all", 280, 0, 300, 64, () => SetAllStyleGroups(picker, true));
+            Button expandAll = SGModUIResources._.CreateButton(content, "Expand all", 600, 0, 300, 64, () => SetAllStyleGroups(picker, false));
             collapseAll.name = "Keep Style Collapse All";
             expandAll.name = "Keep Style Expand All";
-            if (showRandom)
+            picker.multiSelectButton = SGModUIResources._.CreateButton(content, "Multiselect", 920, 0, 260, 64, () =>
             {
-                picker.randomButton = SGModUIResources._.CreateButton(content, "Random", toolbarOffset + 640, 0, 220, 64, () => picker.randomGroup?.Invoke());
-                picker.randomButton.name = "Keep Style Random Group Style";
-                picker.randomButton.interactable = selectedChoice != null && selectedChoice.entireGroup;
-            }
-            CreateStylePreviewVariantSelector(picker, content, toolbarOffset + (showRandom ? 880 : 640));
+                picker.multiSelect = !picker.multiSelect;
+                SetMultiSelectEnabled(picker.multiSelect);
+                picker.draftChoice = CloneChoice(picker.selectedChoice);
+                UpdateMultiSelectControls(picker);
+                RebuildStylePicker(picker);
+            });
+            picker.multiSelectButton.name = "Keep Style Multiselect";
+            float controlsX = 1200;
+            float heightFilterX = CreateStylePreviewVariantSelector(picker, content, controlsX);
+            CreateStyleHeightFilterSelector(picker, content, heightFilterX + 12f);
             CreateStylePickerPalette(picker, content);
-            picker.scroll = SGModUIResources._.CreateScrollList(content, 0, 246, windowWidth - 96, windowHeight - 414, out picker.rows);
+            Canvas.ForceUpdateCanvases();
+            float buttonY = Mathf.Max(0, content.rect.height - 80f);
+            float buttonX = Mathf.Max(0, (content.rect.width - 560f) * .5f);
+            picker.okButton = SGModUIResources._.CreateButton(content, "OK", buttonX, buttonY, 260, 64, () =>
+            {
+                if (!picker.multiSelect) return;
+                picker.commitChoice?.Invoke(CloneChoice(picker.draftChoice));
+                CloseStylePicker();
+            });
+            picker.cancelButton = SGModUIResources._.CreateButton(content, "Cancel", buttonX + 300, buttonY, 260, 64, CloseStylePicker);
+            picker.okButton.name = "Keep Style Multiselect OK";
+            picker.cancelButton.name = "Keep Style Multiselect Cancel";
+            picker.scroll = SGModUIResources._.CreateScrollList(content, 0, 246, windowWidth - 96, windowHeight - 500, out picker.rows);
+            UpdateMultiSelectControls(picker);
             RebuildStylePicker(picker);
         }
 
-        private void CreateStylePreviewVariantSelector(StylePicker picker, RectTransform content, float x)
+        private static void UpdateMultiSelectControls(StylePicker picker)
         {
-            if (picker?.previewEstates == null || picker.previewEstates.Count < 2 || content == null) return;
+            if (picker == null) return;
+            if (picker.multiSelectButton?.targetGraphic != null)
+                picker.multiSelectButton.targetGraphic.color = picker.multiSelect ? new Color(1f, .72f, .28f, 1f) : Color.white;
+            if (picker.defaultButton != null) picker.defaultButton.gameObject.SetActive(!picker.multiSelect);
+            if (picker.selectAllButton != null) picker.selectAllButton.gameObject.SetActive(picker.multiSelect);
+            if (picker.selectNoneButton != null) picker.selectNoneButton.gameObject.SetActive(picker.multiSelect);
+            if (picker.okButton != null) picker.okButton.gameObject.SetActive(picker.multiSelect);
+            if (picker.cancelButton != null) picker.cancelButton.gameObject.SetActive(picker.multiSelect);
+            if (picker.randomButton != null) picker.randomButton.interactable = !picker.multiSelect;
+        }
+
+        private static string BuildStylePickerTitle(string baseTitle, StyleChoice choice, List<StyleOption> options,
+            List<EstateType> previewEstates, EstateType fallbackEstate)
+        {
+            List<StyleSelection> selections = ChoiceSelections(choice);
+            if (selections.Count == 0 || options == null) return baseTitle;
+
+            List<EstateType> estates = previewEstates == null ? new List<EstateType>() : new List<EstateType>(previewEstates);
+            if (estates.Count == 0) estates.Add(fallbackEstate);
+            BuildingHeight[] heights = { BuildingHeight.House, BuildingHeight.MidRise, BuildingHeight.HighRise, BuildingHeight.Any };
+            HashSet<EstateType> foundEstates = new HashSet<EstateType>();
+            HashSet<BuildingHeight> foundHeights = new HashSet<BuildingHeight>();
+
+            foreach (StyleOption option in options)
+            {
+                if (option == null || option.isDefault) continue;
+                bool selected = selections.Exists(selection =>
+                    selection.entireGroup
+                        ? string.Equals(selection.group, option.group, StringComparison.Ordinal)
+                        : string.Equals(selection.group, option.group, StringComparison.Ordinal) &&
+                          string.Equals(selection.label, option.label, StringComparison.Ordinal));
+                if (!selected) continue;
+
+                foreach (EstateType estate in estates)
+                    foreach (BuildingHeight height in heights)
+                    {
+                        StyleOption variant = GetStyleVariant(option, estate, height);
+                        if (variant == null) continue;
+                        foundEstates.Add(variant.estate);
+                        foundHeights.Add(variant.height);
+                    }
+            }
+
+            List<string> incomeLabels = new List<string>();
+            foreach (EstateType estate in estates)
+                if (foundEstates.Contains(estate)) incomeLabels.Add(StyleVariantLabel(estate, estates));
+            List<string> heightLabels = new List<string>();
+            foreach (BuildingHeight height in new[] { BuildingHeight.House, BuildingHeight.MidRise, BuildingHeight.HighRise, BuildingHeight.Any })
+                if (foundHeights.Contains(height)) heightLabels.Add(HeightFilterLabel(height).ToLowerInvariant());
+
+            StringBuilder suffix = new StringBuilder();
+            if (incomeLabels.Count > 0) suffix.Append(" - ").Append(string.Join(", ", incomeLabels));
+            if (heightLabels.Count > 0) suffix.Append(" - ").Append(string.Join(", ", heightLabels));
+            return baseTitle + suffix;
+        }
+
+        private static void UpdateStylePickerTitle(StylePicker picker)
+        {
+            if (picker?.titleText == null) return;
+            picker.titleText.text = BuildStylePickerTitle(picker.baseTitle, PickerChoice(picker), picker.options,
+                picker.previewEstates, picker.selectionEstate);
+        }
+
+        private static StyleChoice PickerChoice(StylePicker picker)
+        {
+            return picker == null ? null : picker.multiSelect ? picker.draftChoice : picker.selectedChoice;
+        }
+
+        private void SetAllStyleChoices(StylePicker picker, bool selectAll)
+        {
+            if (picker == null || !picker.multiSelect) return;
+            StyleChoice choice = new StyleChoice();
+            if (selectAll)
+            {
+                HashSet<string> groups = new HashSet<string>(StringComparer.Ordinal);
+                foreach (StyleOption option in picker.options)
+                    if (!option.isDefault && !string.IsNullOrEmpty(option.group) && groups.Add(option.group))
+                        choice.selections.Add(new StyleSelection { group = option.group, entireGroup = true });
+            }
+            picker.draftChoice = choice;
+            RebuildStylePicker(picker);
+        }
+
+        private float CreateStylePreviewVariantSelector(StylePicker picker, RectTransform content, float x)
+        {
+            if (picker?.previewEstates == null || picker.previewEstates.Count < 2 || content == null) return x;
             int count = picker.previewEstates.Count;
             float width = count == 3 ? 68 : 132;
             float gap = 8;
@@ -1653,9 +2021,10 @@ namespace KeepStyle
                 Button button = SGModUIResources._.CreateButton(content, count == 3 ? string.Empty :
                     (i == 0 ? "Simple" : "Advanced"), x + i * (width + gap), 0, width, 64, () =>
                 {
-                    picker.previewEstate = estate;
+                    picker.incomeFilter = picker.incomeFilter.HasValue && picker.incomeFilter.Value == estate
+                        ? (EstateType?)null : estate;
                     UpdateStylePreviewVariantSelector(picker);
-                    RebuildStylePicker(picker);
+                    RebuildStylePicker(picker, false);
                 });
                 button.name = "Keep Style Preview Variant " + label;
                 picker.estateButtons[estate] = button;
@@ -1668,6 +2037,7 @@ namespace KeepStyle
                 }
             }
             UpdateStylePreviewVariantSelector(picker);
+            return x + count * (width + gap);
         }
 
         private static void UpdateStylePreviewVariantSelector(StylePicker picker)
@@ -1677,7 +2047,7 @@ namespace KeepStyle
             {
                 Button button = pair.Value;
                 if (button == null) continue;
-                bool active = picker.previewEstate == pair.Key;
+                bool active = picker.incomeFilter.HasValue && picker.incomeFilter.Value == pair.Key;
                 Outline outline = button.GetComponent<Outline>();
                 if (active && outline == null) outline = button.gameObject.AddComponent<Outline>();
                 if (outline == null) continue;
@@ -1686,6 +2056,123 @@ namespace KeepStyle
                 outline.effectDistance = new Vector2(3f, 3f);
                 outline.useGraphicAlpha = false;
             }
+        }
+
+        private void CreateStyleHeightFilterSelector(StylePicker picker, RectTransform content, float x)
+        {
+            if (picker == null || content == null) return;
+            const float width = 68f;
+            const float gap = 4f;
+            Array heights = Enum.GetValues(typeof(BuildingHeight));
+            int buttonIndex = 0;
+            for (int i = 0; i < heights.Length; i++)
+            {
+                BuildingHeight height = (BuildingHeight)heights.GetValue(i);
+                if (height == BuildingHeight.Any) continue;
+                Button button = SGModUIResources._.CreateButton(content, string.Empty,
+                    x + buttonIndex++ * (width + gap), 0, width, 64, () =>
+                    {
+                        picker.heightFilter = picker.heightFilter.HasValue && picker.heightFilter.Value == height
+                            ? (BuildingHeight?)null : height;
+                        UpdateStyleHeightFilterSelector(picker);
+                        RebuildStylePicker(picker, false);
+                    });
+                button.name = "Keep Style Height Filter " + height;
+                Image icon = SGModUIResources._.CreateImage(button.transform as RectTransform,
+                    GetHeightFilterIcon(height), 8, 8, 52, 48);
+                icon.name = "Keep Style Height Icon " + height;
+                icon.raycastTarget = false;
+                icon.preserveAspect = true;
+                ToolTipTrigger tooltip = button.gameObject.AddComponent<ToolTipTrigger>();
+                tooltip.tooltipID = -2;
+                tooltip.targetRect = button.transform as RectTransform;
+                tooltip.detail = () => HeightFilterLabel(height);
+                picker.heightButtons[height] = button;
+            }
+            UpdateStyleHeightFilterSelector(picker);
+        }
+
+        private static void UpdateStyleHeightFilterSelector(StylePicker picker)
+        {
+            if (picker?.heightButtons == null) return;
+            foreach (KeyValuePair<BuildingHeight, Button> pair in picker.heightButtons)
+            {
+                Button button = pair.Value;
+                if (button == null) continue;
+                bool active = picker.heightFilter.HasValue && picker.heightFilter.Value == pair.Key;
+                Outline outline = button.GetComponent<Outline>();
+                if (active && outline == null) outline = button.gameObject.AddComponent<Outline>();
+                if (outline == null) continue;
+                outline.enabled = active;
+                outline.effectColor = new Color(1f, .72f, .28f, 1f);
+                outline.effectDistance = new Vector2(3f, 3f);
+                outline.useGraphicAlpha = false;
+            }
+        }
+
+        private static string HeightFilterLabel(BuildingHeight height)
+        {
+            switch (height)
+            {
+                case BuildingHeight.House: return "House";
+                case BuildingHeight.MidRise: return "Mid-rise";
+                case BuildingHeight.HighRise: return "High-rise";
+                default: return "Any height";
+            }
+        }
+
+        private static Sprite GetHeightFilterIcon(BuildingHeight height)
+        {
+            if (heightFilterIcons.TryGetValue(height, out Sprite cached) && cached != null) return cached;
+            const int size = 64;
+            Texture2D texture = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                name = "Keep Style Height Icon " + height,
+                hideFlags = HideFlags.HideAndDontSave,
+                filterMode = FilterMode.Bilinear
+            };
+            Color clear = new Color(0, 0, 0, 0);
+            Color ink = new Color(.95f, .72f, .34f, 1f);
+            Color glass = new Color(.08f, .18f, .2f, 1f);
+            Color[] pixels = new Color[size * size];
+            for (int i = 0; i < pixels.Length; i++) pixels[i] = clear;
+            Action<int, int, int, int, Color> rect = (left, bottom, right, top, color) =>
+            {
+                for (int py = Mathf.Max(0, bottom); py < Mathf.Min(size, top); py++)
+                    for (int px = Mathf.Max(0, left); px < Mathf.Min(size, right); px++)
+                        pixels[py * size + px] = color;
+            };
+            Action<int, int, int, int> building = (left, bottom, right, top) =>
+            {
+                rect(left, bottom, right, top, ink);
+                for (int py = bottom + 5; py < top - 3; py += 10)
+                    for (int px = left + 4; px < right - 3; px += 9)
+                        rect(px, py, Mathf.Min(px + 4, right - 2), Mathf.Min(py + 5, top - 2), glass);
+            };
+            if (height == BuildingHeight.House)
+            {
+                rect(14, 18, 50, 42, ink);
+                for (int px = 10; px < 54; px++)
+                {
+                    int roofY = 42 + Mathf.RoundToInt((px <= 32 ? px - 10 : 54 - px) * .55f);
+                    rect(px, roofY, px + 1, roofY + 3, ink);
+                }
+                rect(28, 18, 36, 32, glass);
+            }
+            else if (height == BuildingHeight.MidRise) building(18, 10, 46, 52);
+            else if (height == BuildingHeight.HighRise) building(21, 6, 43, 58);
+            else
+            {
+                building(8, 11, 24, 42);
+                building(25, 6, 41, 53);
+                building(42, 14, 57, 38);
+            }
+            texture.SetPixels(pixels);
+            texture.Apply(false, true);
+            Sprite sprite = Sprite.Create(texture, new Rect(0, 0, size, size), new Vector2(.5f, .5f), size);
+            sprite.hideFlags = HideFlags.HideAndDontSave;
+            heightFilterIcons[height] = sprite;
+            return sprite;
         }
 
         private static Sprite GetIncomeClassIcon(int index)
@@ -1722,7 +2209,7 @@ namespace KeepStyle
         }
 
         private void RegisterStylePickerTooltip(ToolTipTrigger trigger, StylePicker picker,
-            Func<List<StyleOption>> options, Func<bool> groupSelection, string label)
+            Func<List<StyleOption>> options, Func<bool> groupSelection, string label, bool allVariants = false)
         {
             if (trigger == null || picker == null) return;
             trigger.tooltipID = -2;
@@ -1731,6 +2218,7 @@ namespace KeepStyle
             picker.tooltipTriggers.Add(trigger);
             styleTooltipOptions[trigger] = options;
             styleTooltipGroupSelection[trigger] = groupSelection;
+            if (allVariants) styleTooltipAllVariants.Add(trigger);
             styleTooltipPalettes[trigger] = () => new TooltipPaletteState
             {
                 paletteIndex = picker.paletteIndex,
@@ -1808,6 +2296,13 @@ namespace KeepStyle
                 () => SetPickerColors(picker, -1, -1, false));
             clear.name = "Keep Style Clear Building Colors";
             SetFixedControlSize(clear, 150, 64);
+            if (picker.showRandom)
+            {
+                picker.randomButton = SGModUIResources._.CreateButton(content, "Random Style", controlsX + 258, 120, 220, 64,
+                    () => picker.randomGroup?.Invoke());
+                picker.randomButton.name = "Keep Style Random Style";
+                SetFixedControlSize(picker.randomButton, 220, 64);
+            }
             PaintStylePickerPalette(picker);
         }
 
@@ -2188,9 +2683,10 @@ namespace KeepStyle
             RebuildStylePicker(picker);
         }
 
-        private void RebuildStylePicker(StylePicker picker)
+        private void RebuildStylePicker(StylePicker picker, bool scrollSelectedStyle = true)
         {
             if (picker == null || picker.rows == null) return;
+            UpdateStylePickerTitle(picker);
             for (int i = picker.rows.childCount - 1; i >= 0; i--)
                 UnityEngine.Object.Destroy(picker.rows.GetChild(i).gameObject);
 
@@ -2198,16 +2694,17 @@ namespace KeepStyle
             foreach (StyleOption option in picker.options)
             {
                 if (option.isDefault) continue;
+                if (!GroupHasVisibleStyle(picker, option.group)) continue;
                 if (!groupOrder.Contains(option.group)) groupOrder.Add(option.group);
             }
 
-            RectTransform selectedGroupRow = null;
+            Dictionary<RectTransform, int> selectedGroupRows = new Dictionary<RectTransform, int>();
             RectTransform selectedStyleRow = null;
             foreach (string group in groupOrder)
             {
                 bool collapsed = picker.collapsed.TryGetValue(group, out bool isCollapsed) && isCollapsed;
                 RectTransform groupRow = SGModUIResources.AddRow(picker.rows, 64);
-                bool selectedGroup = picker.selectedChoice != null && picker.selectedChoice.entireGroup && picker.selectedChoice.group == group;
+                int groupState = GetGroupChoiceState(PickerChoice(picker), picker.options, group);
                 UnityEngine.Events.UnityAction toggleGroup = () =>
                 {
                     picker.collapsed[group] = !collapsed;
@@ -2216,14 +2713,10 @@ namespace KeepStyle
                     RebuildStylePicker(picker);
                 };
                 CreateGroupHeader(groupRow);
-                RegisterStylePickerTooltip(groupRow.gameObject.AddComponent<ToolTipTrigger>(), picker,
-                    () => picker.options.FindAll(option => option.group == group && !option.isDefault), () => true,
-                    group);
+                if (collapsed)
+                    RegisterStylePickerTooltip(groupRow.gameObject.AddComponent<ToolTipTrigger>(), picker,
+                        () => GetVisibleGroupStyles(picker, group), () => true, group);
                 CreateDisclosureButton(groupRow, collapsed, toggleGroup);
-                Button disclosure = groupRow.GetComponentInChildren<Button>(true);
-                RegisterStylePickerTooltip(disclosure.gameObject.AddComponent<ToolTipTrigger>(), picker,
-                    () => picker.options.FindAll(option => option.group == group && !option.isDefault), () => true,
-                    group);
                 string groupCaption = group + GroupAvailabilitySuffix(picker.options, group, picker.previewEstates);
                 TextMeshProUGUI groupLabel = SGModUIResources._.CreateLabel(groupRow, groupCaption, 0, 0, 0, 64, 36);
                 groupLabel.fontStyle = FontStyles.Bold;
@@ -2238,35 +2731,48 @@ namespace KeepStyle
                 labelButton.transition = Selectable.Transition.None;
                 labelButton.navigation = new Navigation { mode = Navigation.Mode.None };
                 labelButton.onClick.AddListener(toggleGroup);
-                RegisterStylePickerTooltip(groupLabel.gameObject.AddComponent<ToolTipTrigger>(), picker,
-                    () => picker.options.FindAll(option => option.group == group && !option.isDefault), () => true,
-                    group);
 
 
-                Button allGroup = SGModUIResources._.CreateButton(groupRow, "All the Group", 0, 4, 260, 56, () =>
+                Button allGroup = SGModUIResources._.CreateButton(groupRow, "All", 0, 4, picker.multiSelect ? 128 : 260, 56, () =>
                 {
-                    picker.select?.Invoke(new StyleOption { group = group, entireGroup = true });
-                    CloseStylePicker();
+                    if (picker.multiSelect)
+                    {
+                        picker.draftChoice = ToggleGroupChoice(picker.draftChoice, group, !ChoiceHasGroup(picker.draftChoice, group));
+                        RebuildStylePicker(picker);
+                    }
+                    else
+                    {
+                        picker.select?.Invoke(new StyleOption { group = group, entireGroup = true });
+                        CloseStylePicker();
+                    }
                 });
-                RegisterStylePickerTooltip(allGroup.gameObject.AddComponent<ToolTipTrigger>(), picker,
-                    () => picker.options.FindAll(option => option.group == group && !option.isDefault), () => true,
-                    group);
                 LayoutElement allLayout = allGroup.gameObject.AddComponent<LayoutElement>();
-                allLayout.minWidth = 260;
-                allLayout.preferredWidth = 260;
+                allLayout.minWidth = picker.multiSelect ? 128 : 260;
+                allLayout.preferredWidth = picker.multiSelect ? 128 : 260;
                 allLayout.minHeight = 56;
                 allLayout.preferredHeight = 56;
                 allGroup.transition = Selectable.Transition.None;
-                if (allGroup.targetGraphic != null)
+                allGroup.transition = Selectable.Transition.None;
+                if (picker.multiSelect)
                 {
-                    allGroup.targetGraphic.color = new Color(1f, 1f, 1f, 0f);
+                    Button noneGroup = SGModUIResources._.CreateButton(groupRow, "None", 0, 4, 128, 56, () =>
+                    {
+                        picker.draftChoice = ToggleGroupChoice(picker.draftChoice, group, false);
+                        RebuildStylePicker(picker);
+                    });
+                    LayoutElement noneLayout = noneGroup.gameObject.AddComponent<LayoutElement>();
+                    noneLayout.minWidth = 128;
+                    noneLayout.preferredWidth = 128;
+                    noneLayout.minHeight = 56;
+                    noneLayout.preferredHeight = 56;
+                    noneGroup.transition = Selectable.Transition.None;
                 }
-                if (selectedGroup) selectedGroupRow = groupRow;
+                if (groupState > 0) selectedGroupRows[groupRow] = groupState;
 
 
                 if (collapsed) continue;
-                List<StyleOption> groupStyles = picker.options.FindAll(option => option.group == group && !option.isDefault);
-                const float tileSize = 320f;
+                List<StyleOption> groupStyles = GetVisibleGroupStyles(picker, group);
+                const float tileSize = 364f;
                 const float previewSize = 256f;
                 const float tileGap = 12f;
                 int columns = Mathf.Max(1, Mathf.FloorToInt((picker.availableWidth - 16f + tileGap) / (tileSize + tileGap)));
@@ -2277,15 +2783,23 @@ namespace KeepStyle
                     for (int item = start; item < end; item++)
                     {
                         StyleOption selected = groupStyles[item];
-                        StyleOption selectedVariant = GetStyleVariant(selected, picker.selectionEstate);
-                        StyleOption previewVariant = GetStyleVariant(selected, picker.previewEstate);
+                        StyleOption selectedVariant = GetStyleVariant(selected, picker.selectionEstate, picker.selectionHeight);
+                        StyleOption previewVariant = GetPreferredPreviewVariant(selected, picker);
                         float x = 8f + (item - start) * (tileSize + tileGap);
                         Button styleButton = SGModUIResources._.CreateButton(iconRow, "", x, 4, tileSize, tileSize, () =>
                         {
-                            picker.select?.Invoke(selected);
-                            CloseStylePicker();
+                            if (picker.multiSelect)
+                            {
+                                picker.draftChoice = ToggleStyleChoice(picker.draftChoice, selected, picker.options);
+                                RebuildStylePicker(picker);
+                            }
+                            else
+                            {
+                                picker.select?.Invoke(selected);
+                                CloseStylePicker();
+                            }
                         }, 18f);
-                        styleButton.interactable = selectedVariant != null;
+                        styleButton.interactable = picker.multiSelect || selectedVariant != null;
                         styleButton.name = "Keep Style Preview " + selected.label;
                         if (GroupIdenticalIncomeModels(selected).Count > 1)
                         {
@@ -2300,7 +2814,7 @@ namespace KeepStyle
                         }
                         TMP_Text styleText = styleButton.GetComponentInChildren<TMP_Text>(true);
                         if (styleText != null) styleText.text = string.Empty;
-                        bool isSelected = IsSelectedStyle(picker.selectedChoice, selected);
+                        bool isSelected = IsSelectedStyle(PickerChoice(picker), selected);
                         if (isSelected && !string.IsNullOrEmpty(selected.id)) selectedStyleRow = iconRow;
 
                         if (previewVariant != null)
@@ -2327,32 +2841,23 @@ namespace KeepStyle
                                 preview.color = Color.white;
                                 preview.preserveAspect = true;
                             });
-                            if (isSelected) AddPickerOutline(iconRow, previewX - 8f, 0f, previewSize + 16f, previewSize + 16f);
+                            if (isSelected) AddPickerOutline(iconRow, previewX - 8f, 0f, previewSize + 16f, previewSize + 16f,
+                                groupState == 2 ? new Color(1f, .72f, .28f, 1f) : new Color(.72f, .78f, .82f, 1f));
                         }
-                        else
-                        {
-                            float previewX = x + (tileSize - previewSize) * .5f;
-                            Image emptyPreview = SGModUIResources._.CreateImage(iconRow, GetSolidTooltipSprite(), previewX, 8f, previewSize, previewSize);
-                            emptyPreview.name = "Keep Style Unavailable Income Preview " + selected.label;
-                            emptyPreview.color = new Color(.025f, .045f, .052f, 1f);
-                            emptyPreview.raycastTarget = false;
-                            if (isSelected) AddPickerOutline(iconRow, previewX - 8f, 0f, previewSize + 16f, previewSize + 16f);
-                        }
-
                         GameObject captionObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, iconRow, false);
                         captionObject.name = "Keep Style Preview Caption " + selected.label;
                         TMP_Text caption = captionObject.GetComponent<TMP_Text>();
                         caption.enabled = true;
-                        caption.text = StyleItemLabel(selected.label) + StyleAvailabilitySuffix(selected, picker.previewEstates);
+                        caption.text = FormatStylePickerCaption(selected, picker.previewEstates);
                         caption.color = ColorManager._.lightWhiteSG;
                         caption.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
-                        caption.fontSize = 20;
+                        caption.fontSize = 24;
                         caption.enableAutoSizing = false;
                         caption.enableWordWrapping = true;
-                        caption.overflowMode = TextOverflowModes.Ellipsis;
+                        caption.overflowMode = TextOverflowModes.Overflow;
                         caption.alignment = TextAlignmentOptions.Center;
                         caption.raycastTarget = false;
-                        SGModUIResources.Place(caption, x + 8f, 272f, tileSize - 16f, 48f);
+                        SGModUIResources.Place(caption, x + 8f, 268f, tileSize - 16f, 92f);
                         LayoutElement captionLayout = caption.GetComponent<LayoutElement>();
                         if (captionLayout != null) captionLayout.ignoreLayout = true;
                     }
@@ -2360,8 +2865,10 @@ namespace KeepStyle
             }
             Canvas.ForceUpdateCanvases();
             LayoutRebuilder.ForceRebuildLayoutImmediate(picker.rows);
-            if (selectedGroupRow != null) AddPanelOutline(selectedGroupRow);
-            if (selectedStyleRow != null) ScrollStylePreviewIntoView(picker, selectedStyleRow);
+            foreach (KeyValuePair<RectTransform, int> entry in selectedGroupRows)
+                AddPanelOutline(entry.Key, entry.Value == 2 ? new Color(1f, .72f, .28f, .98f) : new Color(.72f, .78f, .82f, .98f));
+            UpdateMultiSelectControls(picker);
+            if (scrollSelectedStyle && selectedStyleRow != null) ScrollStylePreviewIntoView(picker, selectedStyleRow);
         }
 
         private static void ScrollStylePreviewIntoView(StylePicker picker, RectTransform row)
@@ -2380,10 +2887,20 @@ namespace KeepStyle
 
         private static bool IsSelectedStyle(StyleChoice choice, StyleOption option)
         {
-            if (choice == null) return option.isDefault;
-            if (choice.entireGroup) return option.entireGroup && choice.group == option.group;
-            if (option.isDefault) return string.IsNullOrEmpty(choice.id) && string.IsNullOrEmpty(choice.group);
-            return !string.IsNullOrEmpty(choice.id) && choice.id == option.id;
+            if (option == null) return false;
+            if (option.isDefault) return ChoiceSelections(choice).Count == 0;
+            return ChoiceHasStyle(choice, option.group, option.label);
+        }
+
+        private static int GetGroupChoiceState(StyleChoice choice, List<StyleOption> options, string group)
+        {
+            if (ChoiceHasGroup(choice, group)) return 2;
+            List<StyleOption> members = options.FindAll(option => !option.isDefault && option.group == group);
+            if (members.Count == 0) return 0;
+            int count = 0;
+            foreach (StyleOption option in members)
+                if (ChoiceHasStyle(choice, group, option.label)) count++;
+            return count == 0 ? 0 : count == members.Count ? 2 : 1;
         }
 
         private static Sprite GetRoundedPreviewMask()
@@ -2435,15 +2952,16 @@ namespace KeepStyle
             return selectedPreviewOutline;
         }
 
-        private static void AddPickerOutline(RectTransform parent, float x, float y, float width, float height)
+        private static void AddPickerOutline(RectTransform parent, float x, float y, float width, float height, Color? tint = null)
         {
             Image outline = SGModUIResources._.CreateImage(parent, GetSelectedPreviewOutline(), x, y, width, height);
             outline.name = "Keep Style Selected Dashed Gold Outline";
             outline.raycastTarget = false;
             outline.preserveAspect = false;
+            if (tint.HasValue) outline.color = tint.Value;
         }
 
-        private static void AddPanelOutline(RectTransform panel)
+        private static void AddPanelOutline(RectTransform panel, Color color)
         {
             if (panel == null) return;
             float panelWidth = panel.rect.width;
@@ -2455,7 +2973,7 @@ namespace KeepStyle
             Texture2D texture = new Texture2D(width, height, TextureFormat.RGBA32, false);
             texture.hideFlags = HideFlags.HideAndDontSave;
             texture.SetPixels(new Color[width * height]);
-            Color gold = new Color(1f, .72f, .28f, .98f);
+            Color gold = color;
             const int inset = 2;
             const int thickness = 2;
             const int dash = 10;
@@ -3197,7 +3715,7 @@ namespace KeepStyle
         {
             Image background = row.gameObject.AddComponent<Image>();
             background.color = new Color(0.08f, 0.16f, 0.18f, 0.92f);
-            background.raycastTarget = false;
+            background.raycastTarget = true;
             HorizontalLayoutGroup layout = row.gameObject.AddComponent<HorizontalLayoutGroup>();
             layout.padding = new RectOffset(10, 10, 0, 0);
             layout.spacing = 8;
@@ -3227,6 +3745,7 @@ namespace KeepStyle
                 if (trigger == null) continue;
                 styleTooltipOptions.Remove(trigger);
                 styleTooltipGroupSelection.Remove(trigger);
+                styleTooltipAllVariants.Remove(trigger);
                 styleTooltipPalettes.Remove(trigger);
             }
             picker.tooltipTriggers.Clear();
@@ -3281,18 +3800,14 @@ namespace KeepStyle
                 StyleOption current = options.Find(option => option.id == currentStyle);
                 keepStyles.TryGetValue(lot.data.lotIndex, out string savedChoice);
                 StyleChoice choice = DecodeChoice(savedChoice);
-                List<StyleOption> tooltipStyles = new List<StyleOption>();
-                if (choice != null && choice.entireGroup)
-                    tooltipStyles.AddRange(options.FindAll(option => option.group == choice.group));
-                else if (current != null) tooltipStyles.Add(current);
-                string caption = choice != null && choice.entireGroup ? NormalStyleName(choice.group) :
-                    current == null ? "Default" : StyleItemLabel(current.label);
+                List<StyleOption> tooltipStyles = choice == null && current != null
+                    ? new List<StyleOption> { current } : ChoiceTooltipOptions(choice, options);
+                string caption = choice == null && current != null
+                    ? StyleItemLabel(current.label) : FormatChoice(choice, options, true);
                 SetButtonText(styleButton, caption);
                 censusTooltipStyles[census] = tooltipStyles;
-                censusStyleTooltips[census] = choice == null && current == null ? "Default" :
-                    choice != null && choice.entireGroup ? NormalStyleName(choice.group) :
-                    FormatStyleTooltip(tooltipStyles.Count > 0 ? tooltipStyles[0].label : current?.label ?? choice?.id,
-                        tooltipStyles.Count > 0 ? tooltipStyles[0].group : null);
+                censusStyleTooltips[census] = choice == null && current != null
+                    ? FormatStyleTooltip(current.label, current.group) : FormatChoice(choice, options, false);
                 styleButton.interactable = lot.data.state == LotState.Built;
             }
 
@@ -3306,8 +3821,13 @@ namespace KeepStyle
         public void CaptureChangedCensusStyle(Census census)
         {
             LotUnit lot = GetCurrentLot(census);
-            if (lot == null || !keepStyles.ContainsKey(lot.data.lotIndex)) return;
-            if (TryGetCurrentStyleId(lot, out string styleId)) keepStyles[lot.data.lotIndex] = ChoiceForStyle(lot, styleId);
+            if (lot == null || committingStyleChoices.Contains(lot.data.lotIndex) || !keepStyles.ContainsKey(lot.data.lotIndex)) return;
+            if (TryGetCurrentStyleId(lot, out string styleId))
+            {
+                string savedChoice = keepStyles[lot.data.lotIndex];
+                if (ChoiceMatchesStyle(savedChoice, lot, styleId)) return;
+                keepStyles[lot.data.lotIndex] = ChoiceForStyle(lot, styleId);
+            }
             SaveKeepStyleJson();
         }
 
@@ -3531,11 +4051,21 @@ namespace KeepStyle
             }
         }
 
+        private static BuildingHeight GetLotBuildingHeight(LotUnit lot)
+        {
+            if (lot == null || lot.rci == RCI.S) return BuildingHeight.Any;
+            if (lot.isHouse) return BuildingHeight.House;
+            return lot.estate == EstateType.LC || EstateUtils.IsMediumRise(lot.data.floorsReal, (int)lot.estate)
+                ? BuildingHeight.MidRise : BuildingHeight.HighRise;
+        }
+
         private static List<StyleOption> BuildStyleOptionsWithVariants(LotUnit lot, List<StyleOption> currentOptions,
             List<EstateType> previewEstates)
         {
-            if (lot == null || currentOptions == null || previewEstates == null || previewEstates.Count < 2)
+            if (lot == null || currentOptions == null)
                 return currentOptions ?? new List<StyleOption>();
+            List<EstateType> estates = previewEstates != null && previewEstates.Count > 0
+                ? previewEstates : new List<EstateType> { lot.estate };
 
             StringBuilder cacheKeyBuilder = new StringBuilder();
             try
@@ -3543,7 +4073,7 @@ namespace KeepStyle
                 BuildingSets activeFamily = Assets._.GetBuildingSets(lot);
                 cacheKeyBuilder.Append(SGModBuilding.FamilyKey(activeFamily)).Append('|')
                     .Append((byte)lot.estate).Append('|').Append(lot.data.floorsReal).Append('|');
-                foreach (EstateType estate in previewEstates) cacheKeyBuilder.Append((byte)estate).Append(',');
+                foreach (EstateType estate in estates) cacheKeyBuilder.Append((byte)estate).Append(',');
                 cacheKeyBuilder.Append('|');
                 foreach (StyleOption option in currentOptions) cacheKeyBuilder.Append(option.id).Append(';');
             }
@@ -3554,7 +4084,63 @@ namespace KeepStyle
 
             List<StyleOption> result = new List<StyleOption>();
             Dictionary<string, StyleOption> byDisplay = new Dictionary<string, StyleOption>(StringComparer.Ordinal);
-            foreach (EstateType estate in previewEstates)
+            BuildingSets[] allFamilies = Assets._?.allBuildingSets;
+            if (allFamilies != null)
+            {
+                foreach (EstateType estate in estates)
+                {
+                    foreach (BuildingSets family in allFamilies)
+                    {
+                        if (family == null || family.lod0Sets == null) continue;
+                        if (lot.rci == RCI.S)
+                        {
+                            if (family.service != lot.serviceType) continue;
+                        }
+                        else if (family.service != ServiceType.None || family.estate != estate) continue;
+
+                        for (int index = 0; index < family.lod0Sets.Length; index++)
+                        {
+                            Set prefab = family.lod0Sets[index];
+                            if (prefab == null) continue;
+                            StyleOption display = GetStyleDisplay(prefab, index);
+                            string key = StyleDisplayKey(display.group, display.label);
+                            if (!byDisplay.TryGetValue(key, out StyleOption option))
+                            {
+                                option = new StyleOption { label = display.label, group = display.group };
+                                byDisplay[key] = option;
+                                result.Add(option);
+                            }
+
+                            StyleOption heightVariant = new StyleOption
+                            {
+                                id = SGModBuilding.GetID(family, index),
+                                label = display.label,
+                                group = display.group,
+                                index = index,
+                                family = family,
+                                estate = estate,
+                                hasEstate = true,
+                                height = family.height
+                            };
+                            if (!option.heightVariants.Exists(variant => variant.estate == estate && variant.height == family.height))
+                                option.heightVariants.Add(heightVariant);
+
+                            if (family == Assets._.GetBuildingSets(lot) && estate == (EstateType)lot.data.estate)
+                            {
+                                option.id = heightVariant.id;
+                                option.index = index;
+                                option.family = family;
+                                option.estate = estate;
+                                option.hasEstate = true;
+                                option.height = family.height;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Keep the game's floor-based family choice for actual style application and income previews.
+            foreach (EstateType estate in estates)
             {
                 BuildingSets family = GetBuildingFamilyForEstate(lot, estate);
                 if (family?.lod0Sets == null) continue;
@@ -3563,24 +4149,12 @@ namespace KeepStyle
                     Set prefab = family.lod0Sets[index];
                     if (prefab == null) continue;
                     StyleOption display = GetStyleDisplay(prefab, index);
-                    string key = StyleDisplayKey(display.group, display.label);
-                    if (!byDisplay.TryGetValue(key, out StyleOption option))
-                    {
-                        option = new StyleOption { label = display.label, group = display.group };
-                        byDisplay[key] = option;
-                        result.Add(option);
-                    }
-
+                    if (!byDisplay.TryGetValue(StyleDisplayKey(display.group, display.label), out StyleOption option)) continue;
                     if (option.variants.Exists(variant => variant.estate == estate)) continue;
                     StyleOption variantOption = new StyleOption
                     {
-                        id = SGModBuilding.GetID(family, index),
-                        label = display.label,
-                        group = display.group,
-                        index = index,
-                        family = family,
-                        estate = estate,
-                        hasEstate = true
+                        id = SGModBuilding.GetID(family, index), label = display.label, group = display.group,
+                        index = index, family = family, estate = estate, hasEstate = true, height = family.height
                     };
                     option.variants.Add(variantOption);
                     if (estate == (EstateType)lot.data.estate)
@@ -3590,6 +4164,7 @@ namespace KeepStyle
                         option.family = family;
                         option.estate = estate;
                         option.hasEstate = true;
+                        option.height = family.height;
                     }
                 }
             }
@@ -3607,7 +4182,8 @@ namespace KeepStyle
                         label = current.label,
                         group = current.group,
                         index = current.index,
-                        family = current.family
+                        family = current.family,
+                        height = current.family == null ? BuildingHeight.Any : current.family.height
                     };
                     byDisplay[key] = option;
                     result.Add(option);
@@ -3623,7 +4199,14 @@ namespace KeepStyle
                         index = current.index,
                         family = current.family,
                         estate = currentEstate,
-                        hasEstate = true
+                        hasEstate = true,
+                        height = current.family == null ? BuildingHeight.Any : current.family.height
+                    });
+                    option.heightVariants.Add(new StyleOption
+                    {
+                        id = current.id, label = current.label, group = current.group, index = current.index,
+                        family = current.family, estate = currentEstate, hasEstate = true,
+                        height = current.family == null ? BuildingHeight.Any : current.family.height
                     });
                     option.id = current.id;
                     option.index = current.index;
@@ -3632,16 +4215,121 @@ namespace KeepStyle
                     option.hasEstate = true;
                 }
             }
-            foreach (StyleOption option in result) option.previewEstates = previewEstates;
+            result.Sort(CompareStyleOptions);
+            foreach (StyleOption option in result) option.previewEstates = estates;
             if (!string.IsNullOrEmpty(cacheKey)) styleVariantOptionsCache[cacheKey] = result;
             return result;
         }
 
-        private static StyleOption GetStyleVariant(StyleOption option, EstateType estate)
+        private static int CompareStyleOptions(StyleOption left, StyleOption right)
+        {
+            bool leftBuiltIn = string.Equals(left?.group, BuiltInGroupName, StringComparison.OrdinalIgnoreCase);
+            bool rightBuiltIn = string.Equals(right?.group, BuiltInGroupName, StringComparison.OrdinalIgnoreCase);
+            if (leftBuiltIn != rightBuiltIn) return leftBuiltIn ? -1 : 1;
+            int groupOrder = StringComparer.OrdinalIgnoreCase.Compare(left?.group ?? string.Empty, right?.group ?? string.Empty);
+            if (groupOrder != 0) return groupOrder;
+            int styleOrder = StringComparer.OrdinalIgnoreCase.Compare(StyleItemLabel(left?.label), StyleItemLabel(right?.label));
+            if (styleOrder != 0) return styleOrder;
+            return StringComparer.Ordinal.Compare(left?.id ?? string.Empty, right?.id ?? string.Empty);
+        }
+
+        private static StyleOption GetStyleVariant(StyleOption option, EstateType estate, BuildingHeight height)
         {
             if (option == null) return null;
-            if (option.hasEstate && option.estate == estate) return option;
-            return option.variants.Find(variant => variant.hasEstate && variant.estate == estate);
+            StyleOption exact = option.heightVariants.Find(variant => variant.hasEstate && variant.estate == estate && variant.height == height);
+            if (exact != null) return exact;
+            if (height != BuildingHeight.Any)
+            {
+                ServiceType service = option.family == null ? ServiceType.None : option.family.service;
+                if (service != ServiceType.None) return option.heightVariants.Find(variant => variant.hasEstate && variant.estate == estate);
+                if (HasExactStyleFamily(estate, height, service)) return null;
+                return option.heightVariants.Find(variant => variant.hasEstate && variant.estate == estate && variant.height == BuildingHeight.Any);
+            }
+            return null;
+        }
+
+        private static bool HasExactStyleFamily(EstateType estate, BuildingHeight height, ServiceType service)
+        {
+            BuildingSets[] families = Assets._?.allBuildingSets;
+            if (families == null) return false;
+            if (!ReferenceEquals(families, cachedStyleFamilies))
+            {
+                cachedStyleFamilies = families;
+                cachedExactFamilyKeys.Clear();
+                foreach (BuildingSets family in families)
+                    if (family != null && family.service == ServiceType.None && family.height != BuildingHeight.Any)
+                        cachedExactFamilyKeys.Add(((byte)family.estate) + ":" + ((byte)family.height));
+            }
+            return service == ServiceType.None && cachedExactFamilyKeys.Contains(((byte)estate) + ":" + ((byte)height));
+        }
+
+        private static bool IsStyleVisible(StyleOption option, StylePicker picker)
+        {
+            if (option == null || picker == null) return false;
+            List<EstateType> estates = picker.incomeFilter.HasValue
+                ? new List<EstateType> { picker.incomeFilter.Value }
+                : picker.previewEstates;
+            if (estates == null || estates.Count == 0)
+                estates = option.heightVariants.ConvertAll(variant => variant.estate).Distinct().ToList();
+            BuildingHeight[] heights = picker.heightFilter.HasValue
+                ? new[] { picker.heightFilter.Value }
+                : new[] { BuildingHeight.MidRise, BuildingHeight.House, BuildingHeight.HighRise };
+            foreach (EstateType estate in estates)
+                foreach (BuildingHeight height in heights)
+                    if (GetStyleVariant(option, estate, height) != null) return true;
+            return false;
+        }
+
+        private static bool GroupHasVisibleStyle(StylePicker picker, string group)
+        {
+            return GetVisibleGroupStyles(picker, group).Count > 0;
+        }
+
+        private static List<StyleOption> GetVisibleGroupStyles(StylePicker picker, string group)
+        {
+            return picker?.options == null ? new List<StyleOption>() :
+                picker.options.FindAll(option => option != null && !option.isDefault && option.group == group &&
+                    IsStyleVisible(option, picker));
+        }
+
+        private static StyleOption GetPreferredPreviewVariant(StyleOption option, StylePicker picker)
+        {
+            if (option == null || picker == null) return null;
+            List<EstateType> estates;
+            if (picker.incomeFilter.HasValue) estates = new List<EstateType> { picker.incomeFilter.Value };
+            else
+            {
+                estates = picker.previewEstates == null ? new List<EstateType>() : new List<EstateType>(picker.previewEstates);
+                if (estates.Count == 3)
+                {
+                    EstateType middle = estates[1];
+                    estates.RemoveAt(1);
+                    estates.Insert(0, middle);
+                }
+            }
+            if (estates.Count == 0)
+                foreach (StyleOption variant in option.heightVariants)
+                    if (!estates.Contains(variant.estate)) estates.Add(variant.estate);
+
+            BuildingHeight[] heights = picker.heightFilter.HasValue
+                ? new[] { picker.heightFilter.Value }
+                : new[] { BuildingHeight.MidRise, BuildingHeight.House, BuildingHeight.HighRise };
+            if (picker.incomeFilter.HasValue)
+            {
+                foreach (BuildingHeight height in heights)
+                {
+                    StyleOption match = GetStyleVariant(option, picker.incomeFilter.Value, height);
+                    if (match != null) return match;
+                }
+                return null;
+            }
+            foreach (EstateType estate in estates)
+                foreach (BuildingHeight height in heights)
+                {
+                    StyleOption match = GetStyleVariant(option, estate, height);
+                    if (match != null) return match;
+                }
+            return null;
         }
 
         private static string StyleVariantLabel(EstateType estate, List<EstateType> estates)
@@ -3656,23 +4344,72 @@ namespace KeepStyle
 
         private static string StyleAvailabilitySuffix(StyleOption option, List<EstateType> estates)
         {
-            if (option == null || estates == null || estates.Count < 2) return string.Empty;
-            List<string> available = new List<string>();
-            foreach (EstateType estate in estates)
-                if (GetStyleVariant(option, estate) != null) available.Add(StyleVariantLabel(estate, estates));
-            return available.Count == estates.Count || available.Count == 0
-                ? string.Empty : " (" + string.Join(", ", available) + ")";
+            if (option == null) return string.Empty;
+            string incomeSuffix = string.Empty;
+            if (estates != null && estates.Count > 1)
+            {
+                List<string> availableIncome = new List<string>();
+                foreach (EstateType estate in estates)
+                    if (new[] { BuildingHeight.House, BuildingHeight.MidRise, BuildingHeight.HighRise }
+                        .Any(height => GetStyleVariant(option, estate, height) != null))
+                        availableIncome.Add(StyleVariantLabel(estate, estates));
+                if (availableIncome.Count > 0 && availableIncome.Count < estates.Count)
+                    incomeSuffix = " (" + string.Join(", ", availableIncome) + ")";
+            }
+
+            string heightSuffix = string.Empty;
+            List<EstateType> possibleEstates = estates != null && estates.Count > 0
+                ? estates : option.heightVariants.ConvertAll(variant => variant.estate).Distinct().ToList();
+            BuildingHeight[] heights = { BuildingHeight.House, BuildingHeight.MidRise, BuildingHeight.HighRise };
+            List<string> availableHeights = new List<string>();
+            foreach (BuildingHeight height in heights)
+                if (possibleEstates.Exists(estate => GetStyleVariant(option, estate, height) != null))
+                    availableHeights.Add(HeightFilterLabel(height));
+            if (availableHeights.Count > 0 && availableHeights.Count < heights.Length)
+                heightSuffix = " (" + string.Join(", ", availableHeights) + ")";
+            return incomeSuffix + heightSuffix;
+        }
+
+        private static string FormatStylePickerCaption(StyleOption option, List<EstateType> estates)
+        {
+            string name = StyleItemLabel(option?.label);
+            string suffix = StyleAvailabilitySuffix(option, estates).Trim();
+            if (string.IsNullOrEmpty(suffix)) return name;
+            return name + "\n" + suffix.Replace(") (", ")\n(");
         }
 
         private static string GroupAvailabilitySuffix(List<StyleOption> options, string group, List<EstateType> estates)
         {
-            if (options == null || estates == null || estates.Count < 2) return string.Empty;
-            List<string> available = new List<string>();
-            foreach (EstateType estate in estates)
-                if (options.Exists(option => option.group == group && GetStyleVariant(option, estate) != null))
-                    available.Add(StyleVariantLabel(estate, estates));
-            return available.Count == estates.Count || available.Count == 0
-                ? string.Empty : " (" + string.Join(", ", available) + ")";
+            if (options == null) return string.Empty;
+            List<StyleOption> groupOptions = options.FindAll(option => option.group == group && !option.isDefault);
+            if (groupOptions.Count == 0) return string.Empty;
+            return StyleAvailabilitySuffixForGroup(groupOptions, estates);
+        }
+
+        private static string StyleAvailabilitySuffixForGroup(List<StyleOption> options, List<EstateType> estates)
+        {
+            string incomeSuffix = string.Empty;
+            if (estates != null && estates.Count > 1)
+            {
+                List<string> availableIncome = new List<string>();
+                foreach (EstateType estate in estates)
+                    if (options.Exists(option => new[] { BuildingHeight.House, BuildingHeight.MidRise, BuildingHeight.HighRise }
+                        .Any(height => GetStyleVariant(option, estate, height) != null)))
+                        availableIncome.Add(StyleVariantLabel(estate, estates));
+                if (availableIncome.Count > 0 && availableIncome.Count < estates.Count)
+                    incomeSuffix = " (" + string.Join(", ", availableIncome) + ")";
+            }
+
+            List<EstateType> possibleEstates = estates != null && estates.Count > 0
+                ? estates : options.SelectMany(option => option.heightVariants).Select(variant => variant.estate).Distinct().ToList();
+            BuildingHeight[] heights = { BuildingHeight.House, BuildingHeight.MidRise, BuildingHeight.HighRise };
+            List<string> availableHeights = new List<string>();
+            foreach (BuildingHeight height in heights)
+                if (possibleEstates.Exists(estate => options.Exists(option => GetStyleVariant(option, estate, height) != null)))
+                    availableHeights.Add(HeightFilterLabel(height));
+            string heightSuffix = availableHeights.Count > 0 && availableHeights.Count < heights.Length
+                ? " (" + string.Join(", ", availableHeights) + ")" : string.Empty;
+            return incomeSuffix + heightSuffix;
         }
 
         private static string ChoiceForStyle(LotUnit lot, string styleId)
@@ -3692,35 +4429,60 @@ namespace KeepStyle
             return string.IsNullOrEmpty(normalizedGroup) ? normalizedName : normalizedGroup + "\n" + normalizedName;
         }
 
-        private void ShowStyleTooltipPreview(ToolTip tooltip)
+        private ToolTipTrigger ResolveStyleTooltipTrigger(ToolTip tooltip, string rawText)
         {
-            if (tooltip == null || tooltip.hovered == null || !styleTooltipOptions.TryGetValue(tooltip.hovered, out Func<List<StyleOption>> getOptions))
+            if (tooltip == null) return null;
+            if (tooltip.hovered != null && styleTooltipOptions.ContainsKey(tooltip.hovered)) return tooltip.hovered;
+            if (tooltip.targetRect != null)
             {
-                HideStyleTooltipPreview(tooltip);
+                foreach (ToolTipTrigger trigger in styleTooltipOptions.Keys)
+                    if (trigger != null && trigger.isActiveAndEnabled && trigger.targetRect == tooltip.targetRect)
+                        return trigger;
+            }
+            foreach (KeyValuePair<LotDesigner, ConstructionUi> pair in constructionUIs)
+            {
+                ConstructionUi ui = pair.Value;
+                if (ui?.button == null || !ui.button.gameObject.activeInHierarchy ||
+                    !string.Equals(ui.tooltip, rawText, StringComparison.Ordinal)) continue;
+                foreach (ToolTipTrigger trigger in ui.button.GetComponentsInChildren<ToolTipTrigger>(true))
+                    if (trigger != null && styleTooltipOptions.ContainsKey(trigger)) return trigger;
+            }
+            return null;
+        }
+
+        private void ShowStyleTooltipPreview(ToolTip tooltip, ToolTipTrigger triggerOverride = null, string rawText = null)
+        {
+            if (tooltip == null) return;
+            ToolTipTrigger hovered = triggerOverride ?? ResolveStyleTooltipTrigger(tooltip, rawText);
+            if (hovered == null || !styleTooltipOptions.TryGetValue(hovered, out Func<List<StyleOption>> getOptions))
+            {
+                HideStyleTooltipPreview(tooltip, immediate: true);
                 return;
             }
-            List<StyleOption> options = getOptions?.Invoke();
-            if (options == null)
+            List<StyleOption> suppliedOptions = getOptions?.Invoke();
+            if (suppliedOptions == null)
             {
-                HideStyleTooltipPreview(tooltip);
+                HideStyleTooltipPreview(tooltip, immediate: true);
                 return;
             }
-            options = options.FindAll(option => option != null &&
-                ((!string.IsNullOrEmpty(option.id) && option.family != null) || option.variants.Count > 0));
+            List<StyleOption> options = suppliedOptions.FindAll(option => option != null &&
+                ((!string.IsNullOrEmpty(option.id) && option.family != null) || option.variants.Count > 0 || option.heightVariants.Count > 0));
+            bool allVariants = styleTooltipAllVariants.Contains(hovered);
             if (options.Count == 0)
             {
-                HideStyleTooltipPreview(tooltip);
+                HideStyleTooltipPreview(tooltip, immediate: true);
                 return;
             }
 
-            bool groupPreview = (styleTooltipGroupSelection.TryGetValue(tooltip.hovered, out Func<bool> isGroup) && isGroup()) || options.Count > 1;
-            TooltipPaletteState paletteState = styleTooltipPalettes.TryGetValue(tooltip.hovered, out Func<TooltipPaletteState> getPalette)
+            bool groupPreview = (styleTooltipGroupSelection.TryGetValue(hovered, out Func<bool> isGroup) && isGroup()) || options.Count > 1;
+            TooltipPaletteState paletteState = styleTooltipPalettes.TryGetValue(hovered, out Func<TooltipPaletteState> getPalette)
                 ? getPalette?.Invoke() : null;
             string paletteKey = paletteState == null ? "none" : paletteState.paletteIndex + ":" + paletteState.primaryColor + ":" + paletteState.secondaryColor;
             string heading = GetStyleTooltipGroupHeading(options);
-            string previewKey = heading + "|" + (groupPreview ? "group|" : "style|") + paletteKey + "|" +
+            string previewKey = heading + "|" + (groupPreview ? "group|" : "style|") + (allVariants ? "all-variants|" : "filtered-variants|") + paletteKey + "|" +
                 string.Join("|", options.ConvertAll(StyleOptionPreviewKey));
             StyleTooltipPreview state = GetStyleTooltipPreview(tooltip);
+            state.owner = hovered;
             if (state.key == previewKey && state.panel != null && state.panel.gameObject.activeSelf) return;
             if (state.panel != null)
             {
@@ -3737,6 +4499,11 @@ namespace KeepStyle
             if (tooltip.backgroundImage != null) tooltip.backgroundImage.enabled = false;
             state.key = previewKey;
             RectTransform canvasRect = tooltip.canvasRect;
+            if (canvasRect == null)
+            {
+                HideStyleTooltipPreview(tooltip, immediate: true);
+                return;
+            }
             const float tileGap = 16f;
             float screenAspect = canvasRect.rect.width / Mathf.Max(1f, canvasRect.rect.height);
             float maxPanelHeight = Mathf.Max(240f, canvasRect.rect.height - 48f);
@@ -3745,9 +4512,8 @@ namespace KeepStyle
             List<StyleTooltipCard> cards = new List<StyleTooltipCard>();
             foreach (StyleOption option in options)
             {
-                cards.Add(new StyleTooltipCard { option = option, modelGroups = GroupIdenticalIncomeModels(option) });
+                cards.Add(new StyleTooltipCard { option = option, modelGroups = GroupIdenticalIncomeModels(option, allVariants) });
             }
-
             StyleTooltipLayout layout = CalculateStyleTooltipLayout(cards, heading, paletteState, canvasRect,
                 maxPanelWidth, maxPanelHeight, screenAspect, paletteHeight, tileGap);
             float panelWidth = layout.panelWidth;
@@ -3779,7 +4545,7 @@ namespace KeepStyle
             backgroundImage.type = Image.Type.Simple;
             backgroundImage.raycastTarget = false;
             CanvasGroup overlayGroup = panelObject.GetComponent<CanvasGroup>();
-            overlayGroup.alpha = tooltip.canvasGroup == null ? 1f : tooltip.canvasGroup.alpha;
+            overlayGroup.alpha = 1f;
             overlayGroup.blocksRaycasts = false;
             overlayGroup.interactable = false;
             Canvas overlay = panelObject.AddComponent<Canvas>();
@@ -3920,11 +4686,10 @@ namespace KeepStyle
             return rows;
         }
 
-        private static List<List<StyleOption>> GroupIdenticalIncomeModels(StyleOption option)
+        private static List<List<StyleOption>> GroupIdenticalIncomeModels(StyleOption option, bool allVariants = false)
         {
             List<List<StyleOption>> groups = new List<List<StyleOption>>();
-            List<StyleOption> variants = option?.variants != null && option.variants.Count > 0
-                ? option.variants : option == null ? new List<StyleOption>() : new List<StyleOption> { option };
+            List<StyleOption> variants = GetPossibleStylePreviewVariants(option, allVariants);
             foreach (StyleOption variant in variants)
             {
                 List<StyleOption> match = groups.Find(group => group.Count > 0 && SameStyleModel(group[0], variant));
@@ -3935,88 +4700,70 @@ namespace KeepStyle
                 }
                 match.Add(variant);
             }
-            LogLowHighModelMerge(option, variants);
             return groups;
         }
 
-        private static void LogLowHighModelMerge(StyleOption option, List<StyleOption> variants)
+        private static List<StyleOption> GetPossibleStylePreviewVariants(StyleOption option, bool allVariants = false)
         {
-            if (option == null || variants == null || option.previewEstates == null) return;
-            StyleOption low = variants.Find(variant => variant.hasEstate &&
-                string.Equals(StyleVariantLabel(variant.estate, option.previewEstates), "low", StringComparison.Ordinal));
-            StyleOption mid = variants.Find(variant => variant.hasEstate &&
-                string.Equals(StyleVariantLabel(variant.estate, option.previewEstates), "mid", StringComparison.Ordinal));
-            StyleOption high = variants.Find(variant => variant.hasEstate &&
-                string.Equals(StyleVariantLabel(variant.estate, option.previewEstates), "high", StringComparison.Ordinal));
-            if (low == null || mid == null || high == null || !SameStyleModel(low, high) ||
-                SameStyleModel(low, mid) || SameStyleModel(mid, high)) return;
-
-            string key = option.group + "/" + option.label + "/" + GetStylePrefab(low)?.GetInstanceID() + "/" +
-                GetStylePrefab(mid)?.GetInstanceID() + "/" + GetStylePrefab(high)?.GetInstanceID();
-            if (!loggedIncomeModelComparisons.Add(key)) return;
-            StringBuilder message = new StringBuilder();
-            message.AppendLine("income-model low-high merged; style=" + option.group + " / " + option.label);
-            message.AppendLine(DescribeIncomeStyle("low", low));
-            message.AppendLine(DescribeIncomeStyle("mid", mid));
-            message.AppendLine(DescribeIncomeStyle("high", high));
-            message.AppendLine(DescribeIncomeModelComparison("low", low, "mid", mid));
-            message.AppendLine(DescribeIncomeModelComparison("low", low, "high", high));
-            message.AppendLine(DescribeIncomeModelComparison("mid", mid, "high", high));
-            try
+            List<StyleOption> result = new List<StyleOption>();
+            if (option == null) return result;
+            if (option.heightVariants == null || option.heightVariants.Count == 0)
             {
-                string folder = Instance?.SettingsFolder;
-                if (string.IsNullOrEmpty(folder)) return;
-                Directory.CreateDirectory(folder);
-                File.AppendAllText(Path.Combine(folder, "KeepStyle.log"),
-                    DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message);
+                if (option.variants != null && option.variants.Count > 0) result.AddRange(option.variants);
+                else if (!string.IsNullOrEmpty(option.id) && option.family != null) result.Add(option);
+                return result;
             }
-            catch (Exception) { }
-        }
 
-        private static string DescribeIncomeStyle(string income, StyleOption option)
-        {
-            Set style = GetStylePrefab(option);
-            if (style == null) return income + ": prefab missing";
-            StringBuilder detail = new StringBuilder();
-            detail.Append(income).Append(": set=").Append(style.name).Append('#').Append(style.GetInstanceID())
-                .Append(" material=").Append(style.material == null ? "null" : style.material.name + "#" + style.material.GetInstanceID());
-            for (int subset = 0; subset < Set.SubSetCount; subset++)
+            if (allVariants)
             {
-                GameObject[] sections = style.GetSubSetArray(subset);
-                detail.Append(" subset").Append(subset).Append('[');
-                if (sections != null)
+                foreach (StyleOption variant in option.heightVariants)
+                    if (variant != null && !string.IsNullOrEmpty(variant.id) && variant.family != null &&
+                        !result.Exists(existing => existing.estate == variant.estate && existing.id == variant.id))
+                        result.Add(variant);
+                return result;
+            }
+
+            bool serviceFamily = option.heightVariants.Exists(variant => variant.family != null && variant.family.service != ServiceType.None);
+            if (serviceFamily)
+            {
+                foreach (StyleOption variant in option.heightVariants)
+                    if (!result.Exists(existing => existing.estate == variant.estate && existing.id == variant.id)) result.Add(variant);
+                return result;
+            }
+
+            List<EstateType> estates = new List<EstateType>();
+            foreach (StyleOption variant in option.heightVariants)
+                if (variant != null && !estates.Contains(variant.estate)) estates.Add(variant.estate);
+            BuildingHeight[] concreteHeights = { BuildingHeight.House, BuildingHeight.MidRise, BuildingHeight.HighRise };
+            foreach (EstateType estate in estates)
+            {
+                foreach (BuildingHeight height in concreteHeights)
                 {
-                    for (int index = 0; index < sections.Length; index++)
+                    StyleOption selected = GetStyleVariant(option, estate, height);
+                    if (selected == null) continue;
+                    result.Add(new StyleOption
                     {
-                        if (index > 0) detail.Append(',');
-                        GameObject section = sections[index];
-                        detail.Append(section == null ? "null" : section.name + "#" + section.GetInstanceID());
-                    }
+                        id = selected.id,
+                        label = selected.label,
+                        group = selected.group,
+                        index = selected.index,
+                        family = selected.family,
+                        estate = estate,
+                        height = height,
+                        hasEstate = true,
+                        previewEstates = option.previewEstates
+                    });
                 }
-                detail.Append(']');
+
             }
-            return detail.ToString();
+            return result;
         }
 
-        private static string DescribeIncomeModelComparison(string leftName, StyleOption left, string rightName, StyleOption right)
+        private static string StyleVariantComboLabel(StyleOption variant, List<EstateType> estates)
         {
-            Set leftSet = GetStylePrefab(left);
-            Set rightSet = GetStylePrefab(right);
-            StringBuilder detail = new StringBuilder(leftName).Append('-').Append(rightName)
-                .Append(" sameModel=").Append(SameStyleModel(left, right))
-                .Append(" sameMaterial=").Append(leftSet != null && rightSet != null && leftSet.material == rightSet.material);
-            for (int subset = 0; subset < Set.SubSetCount; subset++)
-            {
-                GameObject[] leftSections = leftSet?.GetSubSetArray(subset);
-                GameObject[] rightSections = rightSet?.GetSubSetArray(subset);
-                bool same = leftSections == null && rightSections == null || leftSections != null && rightSections != null &&
-                    leftSections.Length == rightSections.Length;
-                if (same && leftSections != null)
-                    for (int index = 0; index < leftSections.Length; index++)
-                        if (!ReferenceEquals(leftSections[index], rightSections[index])) { same = false; break; }
-                detail.Append(" subset").Append(subset).Append('=').Append(same ? "same" : "diff");
-            }
-            return detail.ToString();
+            string income = StyleVariantLabel(variant.estate, estates);
+            if (variant.family != null && variant.family.service != ServiceType.None) return income;
+            return income + " / " + HeightFilterLabel(variant.height);
         }
 
         private static Set GetStylePrefab(StyleOption option)
@@ -4053,17 +4800,31 @@ namespace KeepStyle
         private static string StyleOptionPreviewKey(StyleOption option)
         {
             StringBuilder key = new StringBuilder();
+            foreach (StyleOption variant in option?.heightVariants ?? new List<StyleOption>())
+            {
+                if (variant == null) continue;
+                key.Append((byte)variant.estate).Append(':').Append((byte)variant.height).Append(':')
+                    .Append(StylePreviewFamilyKey(variant.family)).Append(':').Append(variant.id).Append(';');
+            }
             if (option != null && option.variants.Count > 0)
             {
                 foreach (StyleOption variant in option.variants)
-                    key.Append((byte)variant.estate).Append(':').Append(SGModBuilding.FamilyKey(variant.family))
+                {
+                    if (variant == null) continue;
+                    key.Append((byte)variant.estate).Append(':').Append(StylePreviewFamilyKey(variant.family))
                         .Append(':').Append(variant.id).Append(';');
+                }
             }
             else if (option != null)
             {
-                key.Append(SGModBuilding.FamilyKey(option.family)).Append(':').Append(option.id);
+                key.Append(StylePreviewFamilyKey(option.family)).Append(':').Append(option.id);
             }
             return option?.group + "/" + option?.label + "=" + key;
+        }
+
+        private static string StylePreviewFamilyKey(BuildingSets family)
+        {
+            return family == null ? "no-family" : SGModBuilding.FamilyKey(family);
         }
 
         private StyleTooltipPreview GetStyleTooltipPreview(ToolTip tooltip)
@@ -4229,7 +4990,10 @@ namespace KeepStyle
         {
             if (tooltip == null || !styleTooltipImages.TryGetValue(tooltip, out StyleTooltipPreview state) || state.panel == null) return;
             CanvasGroup group = state.panel.GetComponent<CanvasGroup>();
-            if (group != null && tooltip.canvasGroup != null) group.alpha = tooltip.canvasGroup.alpha;
+            if (group != null && state.panel.gameObject.activeSelf) group.alpha = 1f;
+            if (!state.panel.gameObject.activeSelf) return;
+            if (state.owner != null && state.owner.isActiveAndEnabled) return;
+            HideStyleTooltipPreview(tooltip, immediate: true);
         }
 
         private static RectTransform CreateStyleTooltipTile(RectTransform panel, StyleTooltipCard card,
@@ -4264,19 +5028,23 @@ namespace KeepStyle
                 preview.preserveAspect = true;
 
                 GameObject tierObject = UnityEngine.Object.Instantiate(ToolTip._.text.gameObject, tile, false);
-                tierObject.name = "Income label " + modelIndex;
+                tierObject.name = "Income and height label " + modelIndex;
                 TMP_Text tier = tierObject.GetComponent<TMP_Text>();
                 tier.enabled = true;
-                List<string> incomeLabels = new List<string>();
+                List<string> combinationLabels = new List<string>();
                 foreach (StyleOption sameModelVariant in sameModelVariants)
-                    if (sameModelVariant.hasEstate)
-                        incomeLabels.Add(StyleVariantLabel(sameModelVariant.estate, option.previewEstates));
-                tier.text = incomeLabels.Count == 0 ? string.Empty : "(" + string.Join(", ", incomeLabels) + ")";
+                {
+                    if (!sameModelVariant.hasEstate) continue;
+                    string combination = StyleVariantComboLabel(sameModelVariant, option.previewEstates);
+                    if (!combinationLabels.Contains(combination)) combinationLabels.Add(combination);
+                }
+                tier.text = combinationLabels.Count == 0 ? string.Empty : "(" + string.Join(", ", combinationLabels) + ")";
                 tier.color = ColorManager._.lightWhiteSG;
                 tier.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
-                tier.fontSize = Mathf.Clamp(previewSize * 0.07f, 9f, 17f);
+                tier.fontSize = Mathf.Clamp(previewSize * 0.078125f, 12f, 20f);
                 tier.enableAutoSizing = false;
-                tier.enableWordWrapping = false;
+                tier.enableWordWrapping = true;
+                tier.overflowMode = TextOverflowModes.Overflow;
                 tier.alignment = TextAlignmentOptions.Center;
                 tier.raycastTarget = false;
                 RectTransform tierRect = tier.rectTransform;
@@ -4284,7 +5052,7 @@ namespace KeepStyle
                 tierRect.anchorMax = new Vector2(0, 1);
                 tierRect.pivot = new Vector2(.5f, 1);
                 tierRect.anchoredPosition = new Vector2(centerX, -previewSize - 10);
-                tierRect.sizeDelta = new Vector2(previewSize, 22);
+                tierRect.sizeDelta = new Vector2(previewSize, Mathf.Clamp(tileSize - previewSize - 90f, 22f, 72f));
                 LayoutElement tierLayout = tier.GetComponent<LayoutElement>();
                 if (tierLayout != null) tierLayout.ignoreLayout = true;
             }
@@ -4296,7 +5064,7 @@ namespace KeepStyle
             label.text = StyleItemLabel(option.label) + "\n" + NormalStyleName(option.group);
             label.color = Color.white;
             label.fontStyle &= ~(FontStyles.UpperCase | FontStyles.SmallCaps);
-            label.fontSize = Mathf.Clamp(previewSize * 0.078125f, 9f, 20f);
+            label.fontSize = Mathf.Clamp(previewSize * 0.09375f, 12f, 24f);
             label.enableAutoSizing = false;
             label.enableWordWrapping = true;
             label.alignment = TextAlignmentOptions.Center;
@@ -4307,16 +5075,17 @@ namespace KeepStyle
             labelRect.anchorMax = new Vector2(1, 0);
             labelRect.pivot = new Vector2(.5f, 0);
             labelRect.offsetMin = new Vector2(4, 2);
-            labelRect.offsetMax = new Vector2(-4, tileSize - previewSize - 42);
+            labelRect.offsetMax = new Vector2(-4, tileSize - previewSize - 90);
             LayoutElement labelLayout = label.GetComponent<LayoutElement>();
             if (labelLayout != null) labelLayout.ignoreLayout = true;
             return tile;
         }
 
-        private void HideStyleTooltipPreview(ToolTip tooltip)
+        private void HideStyleTooltipPreview(ToolTip tooltip, bool immediate = false)
         {
             if (tooltip == null || !styleTooltipImages.TryGetValue(tooltip, out StyleTooltipPreview state)) return;
             if (state.panel != null) state.panel.gameObject.SetActive(false);
+            state.owner = null;
             if (state.nativeStateCaptured)
             {
                 if (tooltip.text != null) tooltip.text.enabled = state.nativeTextEnabled;
@@ -4324,6 +5093,16 @@ namespace KeepStyle
                 state.nativeStateCaptured = false;
             }
             state.key = null;
+        }
+
+        private bool IsPointerInsideStyleTooltipOwner(ToolTip tooltip)
+        {
+            if (tooltip == null || !styleTooltipImages.TryGetValue(tooltip, out StyleTooltipPreview state) ||
+                state.owner == null || !state.owner.isActiveAndEnabled || state.owner.targetRect == null) return false;
+            RectTransform target = state.owner.targetRect;
+            Canvas canvas = target.GetComponentInParent<Canvas>();
+            Camera eventCamera = canvas == null || canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            return RectTransformUtility.RectangleContainsScreenPoint(target, Input.mousePosition, eventCamera);
         }
 
         private static StyleOption GetStyleDisplay(Set style, int index)
@@ -4368,26 +5147,35 @@ namespace KeepStyle
         {
             StyleChoice choice = DecodeChoice(value);
             if (choice == null) return false;
-            if (!choice.entireGroup && choice.id == styleId) return true;
-            string group = choice.group ?? FindGroupForStyle(choice.id);
-            if (string.IsNullOrEmpty(group) || !TryGetStyleOptions(lot, out List<StyleOption> options)) return false;
-            return options.Exists(option => option.id == styleId && option.group == group);
+            StyleOption display = FindStyleDisplay(styleId);
+            if (display != null && ChoiceHasStyle(choice, display.group, display.label)) return true;
+            if (!TryGetStyleOptions(lot, out List<StyleOption> options)) return false;
+            return options.Exists(option => option.id == styleId && ChoiceHasStyle(choice, option.group, option.label));
         }
 
         private static bool ApplyChoice(LotUnit lot, string value)
         {
             StyleChoice choice = DecodeChoice(value);
             if (choice == null) return false;
-            if (!choice.entireGroup && !string.IsNullOrEmpty(choice.id) && TryApplyStyle(lot, choice.id)) return true;
+            if (!TryGetStyleOptions(lot, out List<StyleOption> options)) return false;
+            options = BuildStyleOptionsWithVariants(lot, options, GetStylePreviewEstates(lot));
+            List<StyleOption> candidates = ResolveChoiceOptions(choice, options, lot);
+            if (candidates.Count == 0) candidates = GetDefaultStyleOptions(options, lot);
+            if (candidates.Count == 0) return false;
+            return TryApplyStyle(lot, candidates[UnityEngine.Random.Range(0, candidates.Count)].id);
+        }
 
-            string group = choice.group ?? FindGroupForStyle(choice.id);
-            if (string.IsNullOrEmpty(group)) return false;
-            List<string> ids = new List<string>();
-            List<string> labels = new List<string>();
-            List<string> groups = new List<string>();
-            if (!TryGetStyleOptions(lot, ids, labels, groups)) return false;
-            int index = PickRandomGroupIndex(groups, group);
-            return index >= 0 && TryApplyStyle(lot, ids[index]);
+        private static List<StyleOption> GetDefaultStyleOptions(List<StyleOption> options, LotUnit lot)
+        {
+            List<StyleOption> result = new List<StyleOption>();
+            if (options == null) return result;
+            foreach (StyleOption option in options)
+            {
+                if (option == null || option.isDefault) continue;
+                StyleOption variant = lot == null ? option : GetStyleVariant(option, lot.estate, GetLotBuildingHeight(lot));
+                if (variant != null) result.Add(variant);
+            }
+            return result;
         }
 
         private static string StyleItemLabel(string label)
@@ -4946,36 +5734,70 @@ namespace KeepStyle
         [HarmonyPatch(typeof(ToolTip), "ShowGameObjectRawName")]
         private static class StyleTooltipShowPatch
         {
-            private static void Postfix(ToolTip __instance)
+            private static void Postfix(ToolTip __instance, string objectName)
             {
-                Instance?.ShowStyleTooltipPreview(__instance);
+                Instance?.ShowStyleTooltipPreview(__instance, rawText: objectName);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTipTrigger), nameof(ToolTipTrigger.OnPointerEnter))]
+        private static class StyleTooltipPointerEnterPatch
+        {
+            private static void Postfix(ToolTipTrigger __instance)
+            {
+                if (__instance != null && ToolTip._ != null && Instance != null &&
+                    Instance.styleTooltipOptions.ContainsKey(__instance))
+                    Instance.ShowStyleTooltipPreview(ToolTip._, __instance);
+            }
+        }
+
+        [HarmonyPatch(typeof(ToolTipTrigger), nameof(ToolTipTrigger.OnPointerExit))]
+        private static class StyleTooltipPointerExitPatch
+        {
+            private static bool Prefix(ToolTipTrigger __instance)
+            {
+                if (__instance == null || ToolTip._ == null || Instance == null ||
+                    !Instance.styleTooltipOptions.ContainsKey(__instance)) return true;
+                RectTransform target = __instance.targetRect;
+                Canvas canvas = target == null ? null : target.GetComponentInParent<Canvas>();
+                Camera eventCamera = canvas == null || canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+                if (target != null && RectTransformUtility.RectangleContainsScreenPoint(target, Input.mousePosition, eventCamera))
+                {
+                    return false;
+                }
+                ToolTipTrigger active = ToolTip._.hovered;
+                if (Instance.styleTooltipImages.TryGetValue(ToolTip._, out StyleTooltipPreview state) && state.owner != null)
+                    active = state.owner;
+                if (active == null || active == __instance)
+                    return true;
+                return false;
             }
         }
 
         [HarmonyPatch(typeof(ToolTip), "ShowText")]
         private static class OtherTooltipTextPatch
         {
-            private static void Prefix(ToolTip __instance)
+            private static void Postfix(ToolTip __instance)
             {
-                Instance?.HideStyleTooltipPreview(__instance);
+                Instance?.ShowStyleTooltipPreview(__instance);
             }
         }
 
         [HarmonyPatch(typeof(ToolTip), "Show")]
         private static class OtherTooltipLocPatch
         {
-            private static void Prefix(ToolTip __instance)
+            private static void Postfix(ToolTip __instance)
             {
-                Instance?.HideStyleTooltipPreview(__instance);
+                Instance?.ShowStyleTooltipPreview(__instance);
             }
         }
 
         [HarmonyPatch(typeof(ToolTip), "ShowCustom")]
         private static class OtherTooltipCustomPatch
         {
-            private static void Prefix(ToolTip __instance)
+            private static void Postfix(ToolTip __instance)
             {
-                Instance?.HideStyleTooltipPreview(__instance);
+                Instance?.ShowStyleTooltipPreview(__instance);
             }
         }
 
@@ -4984,7 +5806,9 @@ namespace KeepStyle
         {
             private static void Postfix(ToolTip __instance)
             {
-                Instance?.HideStyleTooltipPreview(__instance);
+                if (Instance == null) return;
+                if (Instance.IsPointerInsideStyleTooltipOwner(__instance)) return;
+                Instance.HideStyleTooltipPreview(__instance, immediate: true);
             }
         }
 
@@ -5002,7 +5826,7 @@ namespace KeepStyle
         {
             private static void Postfix(ToolTip __instance)
             {
-                Instance?.HideStyleTooltipPreview(__instance);
+                Instance?.HideStyleTooltipPreview(__instance, immediate: true);
             }
         }
 
